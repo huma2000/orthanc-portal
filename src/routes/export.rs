@@ -30,6 +30,7 @@ use axum::response::Response;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
@@ -75,7 +76,7 @@ pub async fn cd_export(
     // The audit log names the studies with their server (`key:id`).
     let named = raw.join(",");
     let (orthanc, _, ids) = state.orthancs.resolve_together(&user, &raw)?;
-    let _slot = EXPORT_GATE.try_acquire().map_err(|_| {
+    let slot = EXPORT_GATE.try_acquire().map_err(|_| {
         AppError::TooManyRequests("Two exports are being prepared already: try again in a minute".into())
     })?;
 
@@ -137,11 +138,17 @@ pub async fn cd_export(
         _ => None,
     };
     let page = patient_page(&settings.portal_name, &studies, settings.language, weasis_name.as_deref());
-    let (media_path, output_path) = (media.0.clone(), output.0.clone());
-    let viewer_files = tokio::task::spawn_blocking(move || assemble(&media_path, &output_path, &page, viewer))
-        .await
-        .map_err(|e| AppError::Internal(format!("export task failed: {e}")))??;
-    drop(media); // no longer needed
+    // The worker owns the export's slot and its files: if the browser goes away meanwhile, the slot
+    // stays taken (at most two exports on disk) and the files are deleted once the ZIP is closed,
+    // not while it is still being written.
+    let (viewer_files, output) = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let written = assemble(&media.0, &output.0, &page, viewer);
+        drop(media); // no longer needed
+        written.map(|files| (files, output))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("export task failed: {e}")))??;
 
     let template = &settings.download_name_template;
     let file_name = if studies.len() == 1 {
@@ -177,10 +184,16 @@ fn assemble(media: &Path, output: &Path, page: &str, viewer: Viewer) -> AppResul
     let mut archive = zip::ZipArchive::new(std::fs::File::open(media).map_err(|e| fail("open", &e))?)
         .map_err(|e| fail("read", &e))?;
     let mut writer = zip::ZipWriter::new(std::fs::File::create(output).map_err(|e| fail("create", &e))?);
-    let mut taken: Vec<String> = Vec::with_capacity(archive.len() + 1);
+    // The names a viewer file must not take (upper case). The images (`IMAGES/...`, one entry per
+    // image: tens of thousands for a big study) are kept out of it: no viewer file can go there
+    // anyway, so the set stays a handful of names and each check is one lookup.
+    let mut taken: HashSet<String> = HashSet::new();
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(|e| fail("entry", &e))?;
-        taken.push(entry.name().map_err(|e| fail("entry name", &e))?.to_ascii_uppercase());
+        let upper = entry.name().map_err(|e| fail("entry name", &e))?.to_ascii_uppercase();
+        if !upper.starts_with("IMAGES/") {
+            taken.insert(upper);
+        }
         writer.raw_copy_file(entry).map_err(|e| fail("copy", &e))?;
     }
 
@@ -188,7 +201,7 @@ fn assemble(media: &Path, output: &Path, page: &str, viewer: Viewer) -> AppResul
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(false);
     writer.start_file("README.html", stored).map_err(|e| fail("page", &e))?;
     writer.write_all(page.as_bytes()).map_err(|e| fail("page", &e))?;
-    taken.push("README.HTML".into());
+    taken.insert("README.HTML".into());
 
     let mut added = 0;
     if let Viewer::Weasis { package, cd } = &viewer {
@@ -248,7 +261,7 @@ fn assemble(media: &Path, output: &Path, page: &str, viewer: Viewer) -> AppResul
 /// `Autorun.inf` and `RUN.bat`. Returns the number of files added.
 fn add_weasis(
     writer: &mut zip::ZipWriter<std::fs::File>,
-    taken: &[String],
+    taken: &HashSet<String>,
     package: &Path,
     cd: &crate::cdviewer::CdBranding,
 ) -> Result<usize, String> {

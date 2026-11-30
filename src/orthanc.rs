@@ -337,6 +337,28 @@ impl OrthancClient {
         Ok(self.check(resp).await?.text().await?)
     }
 
+    /// `GET path` as text, at most `max_bytes` of it (read as it arrives, the rest never read).
+    /// Returns the text and whether it was cut.
+    pub async fn get_text_capped(&self, path: &str, max_bytes: usize) -> Result<(String, bool), AppError> {
+        use futures_util::StreamExt;
+        let resp = self.request(Method::GET, path).timeout(JSON_TIMEOUT).send().await?;
+        let mut chunks = self.check(resp).await?.bytes_stream();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut cut = false;
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            let room = max_bytes - bytes.len();
+            if chunk.len() > room {
+                bytes.extend_from_slice(&chunk[..room]);
+                cut = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        // A cut can fall inside a character: the lossy conversion replaces the broken end.
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
+    }
+
     /// `GET path`, checked but NOT read: the caller streams it (a DICOM file, a PDF, a NIfTI file).
     pub async fn get_stream(&self, path: &str) -> Result<Response, AppError> {
         let resp = self.request(Method::GET, path).send().await?;
@@ -367,6 +389,56 @@ impl OrthancClient {
             }
             _ => Map::new(),
         }
+    }
+
+    /// `GET /studies` (the ID of every study), read as it arrives: a 64-bit hash of each ID is kept,
+    /// never the list itself, which is tens of megabytes on a big archive (and would be several
+    /// times that once parsed). The same ID gives the same hash on every server, so the sets of
+    /// several servers can be joined to count distinct studies.
+    pub async fn study_id_hashes(&self) -> Result<std::collections::HashSet<u64>, AppError> {
+        use futures_util::StreamExt;
+        use std::hash::Hasher;
+        let unexpected = || AppError::Upstream("unexpected answer from /studies".into());
+        let resp = self.request(Method::GET, "/studies").timeout(JSON_TIMEOUT).send().await?;
+        let mut chunks = self.check(resp).await?.bytes_stream();
+        let mut ids = std::collections::HashSet::new();
+        // A JSON list of strings, read byte by byte: `["id", "id", ...]`.
+        let mut current: Vec<u8> = Vec::with_capacity(64);
+        let (mut opened, mut closed, mut inside, mut escaped) = (false, false, false, false);
+        while let Some(chunk) = chunks.next().await {
+            for &byte in chunk?.iter() {
+                if inside {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                        continue;
+                    } else if byte == b'"' {
+                        inside = false;
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        hasher.write(&current);
+                        ids.insert(hasher.finish());
+                        current.clear();
+                        continue;
+                    }
+                    if current.len() < 256 {
+                        current.push(byte);
+                    }
+                } else if byte == b'"' && opened && !closed {
+                    inside = true;
+                } else if byte == b'[' && !opened {
+                    opened = true;
+                } else if byte == b']' && opened && !closed {
+                    closed = true;
+                } else if !(byte.is_ascii_whitespace() || byte == b',') {
+                    return Err(unexpected());
+                }
+            }
+        }
+        if !closed || inside {
+            return Err(unexpected());
+        }
+        Ok(ids)
     }
 
     /// `POST /tools/find` - returns the array of matching resources.

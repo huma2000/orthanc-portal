@@ -811,7 +811,7 @@ async function newLink(admin, body) {
     const panel = u.$(".update-panel");
     check("Settings > General: the version, the newer one and how to update THIS installation (built from source here)",
       !!panel && /A newer version is published: 99\.0\.0/.test(panel.textContent) && /Built from the source code/.test(panel.textContent)
-      && u.$$(".update-steps code").map((c) => c.textContent).includes("cargo build --release"), panel && panel.textContent.slice(0, 300));
+      && u.$$(".update-steps code").map((c) => c.textContent).some((t) => t.startsWith("cargo build")), panel && panel.textContent.slice(0, 300));
     u.click(u.button(u.$(".update-notice") || u.$("main"), "Hide")); await sleep(200);
     check("...the notice can be hidden for that version", !u.$(".update-notice"));
     const v = await makeDom(STAFF); await v.login("reader", "ReaderPass123");

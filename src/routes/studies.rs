@@ -304,21 +304,22 @@ pub fn comparator(order_by: Option<&Value>) -> impl Fn(&Value, &Value) -> Orderi
                 .collect()
         })
         .unwrap_or_default();
+    /// The value a row is sorted on, borrowed (merging compares rows many times).
+    fn sort_value<'v>(v: &'v Value, key: &str, metadata: bool) -> &'v str {
+        let found = if metadata {
+            &v[key]
+        } else {
+            [&v["MainDicomTags"], &v["PatientMainDicomTags"], &v["RequestedTags"]]
+                .into_iter()
+                .map(|tags| &tags[key])
+                .find(|t| !t.is_null())
+                .unwrap_or(&Value::Null)
+        };
+        found.as_str().unwrap_or_default()
+    }
     move |a: &Value, b: &Value| {
         for (key, metadata, descending) in &keys {
-            let read = |v: &Value| -> String {
-                let found = if *metadata {
-                    &v[key.as_str()]
-                } else {
-                    [&v["MainDicomTags"], &v["PatientMainDicomTags"], &v["RequestedTags"]]
-                        .into_iter()
-                        .map(|tags| &tags[key.as_str()])
-                        .find(|t| !t.is_null())
-                        .unwrap_or(&Value::Null)
-                };
-                found.as_str().unwrap_or_default().to_string()
-            };
-            let ordering = read(a).cmp(&read(b));
+            let ordering = sort_value(a, key, *metadata).cmp(sort_value(b, key, *metadata));
             let ordering = if *descending { ordering.reverse() } else { ordering };
             if ordering != Ordering::Equal {
                 return ordering;

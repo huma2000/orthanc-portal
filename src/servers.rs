@@ -25,7 +25,6 @@ use crate::orthanc::OrthancClient;
 use crate::settings::{Settings, MAIN_SERVER};
 use crate::util::is_valid_orthanc_id;
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -406,22 +405,23 @@ impl OrthancPool {
             return Some(count);
         }
         let now = crate::util::now_unix();
-        let lists = futures_util::future::join_all(servers.iter().map(|(_, client)| async move {
-            match tokio::time::timeout(LIST_TIMEOUT, client.get_json("/studies")).await {
-                Ok(Ok(Value::Array(ids))) => Some(ids),
+        // A 64-bit hash per ID is enough to tell studies apart (and much smaller than the IDs);
+        // each list is hashed as it arrives, never held whole (see `study_id_hashes`).
+        let sets = futures_util::future::join_all(servers.iter().map(|(_, client)| async move {
+            match tokio::time::timeout(LIST_TIMEOUT, client.study_id_hashes()).await {
+                Ok(Ok(ids)) => Some(ids),
                 _ => None,
             }
         }))
         .await;
-        // A 64-bit hash per ID is enough to tell studies apart (and much smaller than the IDs).
         let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for list in lists {
-            ids.extend(list?.iter().filter_map(Value::as_str).map(|id| {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                id.hash(&mut hasher);
-                hasher.finish()
-            }));
+        for set in sets {
+            let set = set?;
+            if ids.is_empty() {
+                ids = set;
+            } else {
+                ids.extend(set);
+            }
         }
         let count = ids.len() as u64;
         self.distinct.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (count, now));

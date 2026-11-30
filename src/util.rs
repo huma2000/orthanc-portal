@@ -167,12 +167,26 @@ pub async fn temp_file_download(
     content_type: &str,
     file_name: &str,
 ) -> Result<axum::response::Response, AppError> {
+    let path = temp.0.clone();
+    file_download(&path, temp, content_type, file_name).await
+}
+
+/// Answers with a file on disk as a download, read as it is sent (never held in memory).
+/// `guard` lives as long as the stream (a [`TempFile`] deletes the file at the end; `()` keeps it).
+pub async fn file_download<G: Send + 'static>(
+    path: &std::path::Path,
+    guard: G,
+    content_type: &str,
+    file_name: &str,
+) -> Result<axum::response::Response, AppError> {
     use tokio::io::AsyncReadExt;
-    let size = std::fs::metadata(&temp.0).map(|m| m.len()).unwrap_or(0);
-    let file = tokio::fs::File::open(&temp.0)
-        .await
-        .map_err(|e| AppError::Internal(format!("cannot read {file_name}: {e}")))?;
-    let stream = futures_util::stream::unfold((file, temp), |(mut file, guard)| async move {
+    let file =
+        tokio::fs::File::open(path).await.map_err(|e| AppError::Internal(format!("cannot read {file_name}: {e}")))?;
+    // The size of the file opened (not of the path again: a log file keeps growing meanwhile;
+    // what is sent stops at this size, so the announced length is always right).
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let file = file.take(size);
+    let stream = futures_util::stream::unfold((file, guard), |(mut file, guard)| async move {
         let mut buffer = vec![0u8; 256 * 1024];
         match file.read(&mut buffer).await {
             Ok(0) => None,

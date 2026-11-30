@@ -159,14 +159,21 @@ pub struct Member {
 }
 
 impl Member {
-    /// The key under which a successful check is remembered for one invitation.
-    fn key(&self, share_id: i64) -> String {
-        format!(
-            "{share_id}|{}|{}|{}",
-            self.study,
-            self.series.as_deref().unwrap_or(""),
-            self.instance.as_deref().unwrap_or("")
-        )
+    /// The key under which a successful check is remembered for one invitation: 128 bits of a
+    /// SHA-256 of the invitation and the UIDs (16 bytes instead of a ~150-byte text per entry,
+    /// and nothing allocated per lookup). A collision, which would let a guest reach an image of
+    /// another study, is out of reach for a cryptographic hash even with the UIDs chosen by them.
+    fn key(&self, share_id: i64) -> u128 {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(share_id.to_le_bytes());
+        // Each part ends with a byte that never appears in a UID, so parts cannot shift.
+        for part in [Some(self.study.as_str()), self.series.as_deref(), self.instance.as_deref()] {
+            hash.update(part.unwrap_or("").as_bytes());
+            hash.update([0xFF]);
+        }
+        let digest = hash.finalize();
+        u128::from_le_bytes(digest[..16].try_into().expect("16 bytes"))
     }
 }
 
@@ -209,7 +216,11 @@ pub fn wado_member(query: Option<&str>) -> Option<Member> {
 /// viewer reading hundreds of frames costs one question per series, not one per image or frame.
 #[derive(Clone, Default)]
 pub struct MemberCache {
-    inner: Arc<Mutex<HashMap<String, i64>>>,
+    inner: Arc<Mutex<HashMap<u128, i64>>>,
+    /// Held while the images of a series are listed for a guest (one lock per stripe of series):
+    /// a viewer asks for many frames of a series at once, and they all wait for ONE listing
+    /// instead of each asking Orthanc for every image of the series.
+    listing: Arc<[tokio::sync::Mutex<()>; 16]>,
 }
 
 /// A check is trusted this long (images do not move between studies, but an invitation can be
@@ -219,8 +230,13 @@ const MEMBER_TTL_SECS: i64 = 600;
 const MEMBER_CACHE_MAX: usize = 50_000;
 
 impl MemberCache {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, i64>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<u128, i64>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for the right to list the images of `member`'s series for this invitation.
+    pub async fn listing(&self, share_id: i64, member: &Member) -> tokio::sync::MutexGuard<'_, ()> {
+        self.listing[(member.key(share_id) % 16) as usize].lock().await
     }
 
     pub fn knows(&self, share_id: i64, member: &Member, now: i64) -> bool {

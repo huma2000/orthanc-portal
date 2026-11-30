@@ -220,7 +220,10 @@ pub const ANONYMIZED_LABEL: &str = "shared-anonymized";
 
 /// Every study with this Orthanc label (at most [`MAX_STUDIES_PER_LINK`], newest study date first).
 /// The server finds them itself: the link shares exactly the studies that have the label now.
-async fn labelled_studies(state: &AppState, label: &str) -> AppResult<Vec<String>> {
+async fn labelled_studies(state: &AppState, user: &crate::db::User, label: &str) -> AppResult<Vec<String>> {
+    // The default server's studies, so only for an account that may use it (otherwise the answer
+    // would tell whether studies with that label exist there).
+    let orthanc = state.orthancs.default_for(user)?;
     let settings = state.settings.get();
     feature(settings.share_label && settings.labels_enabled, "Sharing every study of a label is switched off")?;
     let label = label.trim();
@@ -232,8 +235,7 @@ async fn labelled_studies(state: &AppState, label: &str) -> AppResult<Vec<String
         "OrderBy": [{ "Type": "DicomTag", "Key": "StudyDate", "Direction": "DESC" }],
         "Limit": MAX_STUDIES_PER_LINK + 1,
     });
-    let ids: Vec<String> = state
-        .orthanc
+    let ids: Vec<String> = orthanc
         .find(&body)
         .await?
         .iter()
@@ -328,6 +330,11 @@ pub async fn delete_copies(state: &AppState, copies: &[String]) -> bool {
 
 /// Housekeeping (main.rs, and right after a revocation): the anonymized copies of links that ended.
 pub async fn delete_ended_copies(state: &AppState) {
+    // One clean-up at a time (housekeeping and a revocation can start one at the same moment):
+    // otherwise both delete the same copies and record them twice. The one waiting reads the
+    // list again afterwards, so a link revoked meanwhile is not missed.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _running = ONE_AT_A_TIME.lock().await;
     let Ok(due) = state.db.copies_to_delete(now_unix()) else { return };
     for (id, copies) in due {
         if delete_copies(state, &copies).await && state.db.mark_copies_deleted(id).is_ok() {
@@ -351,9 +358,11 @@ pub async fn create_multi_share(
         if !ids.is_empty() {
             return Err(AppError::BadRequest("Share either a list of studies or a label, not both".into()));
         }
-        ids = labelled_studies(&state, &label).await?;
+        ids = labelled_studies(&state, &user, &label).await?;
     }
-    ids.dedup();
+    // Each study once, in the order chosen (`dedup` alone only removes duplicates side by side).
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
     feature(ids.len() < 2 || state.settings.get().multi_study_shares, "Links for several studies are switched off")?;
     if ids.is_empty() || ids.len() > MAX_STUDIES_PER_LINK {
         return Err(AppError::BadRequest(format!("Choose 1 to {MAX_STUDIES_PER_LINK} studies")));

@@ -618,6 +618,15 @@ impl Db {
             conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT ''", [])?;
         }
 
+        // Transfers: the housekeeping clean-up and the statistics read them by time, and the
+        // Transfers tab of a person who is not an administrator (refreshed every few seconds while
+        // a job runs) by user name. Without these, both read the whole table, which keeps
+        // growing when the audit retention is 0 (keep everything, the default).
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_transfers_ts ON transfers (ts);
+             CREATE INDEX IF NOT EXISTS idx_transfers_user ON transfers (username COLLATE NOCASE, id);",
+        )?;
+
         // Room for every statement of this file in the prepared-statement cache (see `lock`).
         conn.set_prepared_statement_cache_capacity(64);
 
@@ -884,7 +893,15 @@ impl Db {
     /// Number of enabled administrators. Used to refuse changes that would leave
     /// the portal without anyone able to manage users.
     pub fn count_active_admins(&self) -> Result<usize, AppError> {
-        Ok(self.list_users()?.iter().filter(|u| u.active && u.permissions.contains(Permission::Admin)).count())
+        // Counted by SQLite, without reading every account (permissions are stored `read,admin,...`).
+        let conn = self.lock();
+        let count: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM users
+                 WHERE active = 1 AND (',' || REPLACE(permissions, ' ', '') || ',') LIKE ?1",
+            )?
+            .query_row(params![format!("%,{},%", Permission::Admin.as_str())], |r| r.get(0))?;
+        Ok(count as usize)
     }
 
     // ----------------------------------------------------------------- audit
@@ -939,13 +956,20 @@ impl Db {
     /// Latest transfers, newest first. `only_user = Some(name)` restricts the list
     /// to that user's own transfers (administrators pass `None` to see them all).
     pub fn recent_transfers(&self, only_user: Option<&str>, limit: i64) -> Result<Vec<Transfer>, AppError> {
+        const COLUMNS: &str =
+            "id, ts, username, study_id, label, target, job_id, final_state, final_error, final_info, direction";
         let conn = self.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, ts, username, study_id, label, target, job_id, final_state, final_error, final_info, direction FROM transfers
-             WHERE (?1 IS NULL OR username = ?1 COLLATE NOCASE)
-             ORDER BY id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![only_user, limit], |r| {
+        // Two statements rather than `(?1 IS NULL OR username = ?1)`, which SQLite cannot answer
+        // from an index: one person's transfers come from `idx_transfers_user`, newest first.
+        let (sql, user) = match only_user {
+            Some(user) => (
+                format!("SELECT {COLUMNS} FROM transfers WHERE username = ?1 COLLATE NOCASE ORDER BY id DESC LIMIT ?2"),
+                user,
+            ),
+            None => (format!("SELECT {COLUMNS} FROM transfers WHERE ?1 = ?1 ORDER BY id DESC LIMIT ?2"), ""),
+        };
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![user, limit], |r| {
             Ok(Transfer {
                 id: r.get(0)?,
                 ts: r.get(1)?,
@@ -1061,17 +1085,19 @@ impl Db {
     /// seconds). Returns how many rows were removed.
     pub fn purge_older_than(&self, cutoff: i64) -> Result<usize, AppError> {
         let conn = self.lock();
-        let audit = conn.prepare_cached("DELETE FROM audit_log WHERE ts < ?1")?.execute(params![cutoff])?;
-        let transfers = conn.prepare_cached("DELETE FROM transfers WHERE ts < ?1")?.execute(params![cutoff])?;
+        // One transaction: one write to the journal instead of four.
+        let tx = conn.unchecked_transaction()?;
+        let audit = tx.prepare_cached("DELETE FROM audit_log WHERE ts < ?1")?.execute(params![cutoff])?;
+        let transfers = tx.prepare_cached("DELETE FROM transfers WHERE ts < ?1")?.execute(params![cutoff])?;
         // Links that expired before the cut-off are no use any more either (once the anonymized
         // copies they own are deleted: the row is what remembers them).
-        let shares = conn
+        let shares = tx
             .prepare_cached(
                 "DELETE FROM shares WHERE expires_at < ?1 AND (owned_copies IS NULL OR copies_deleted = 1)",
             )?
             .execute(params![cutoff])?;
-        let uploads =
-            conn.prepare_cached("DELETE FROM upload_links WHERE expires_at < ?1")?.execute(params![cutoff])?;
+        let uploads = tx.prepare_cached("DELETE FROM upload_links WHERE expires_at < ?1")?.execute(params![cutoff])?;
+        tx.commit()?;
         Ok(audit + transfers + shares + uploads)
     }
 
@@ -1177,13 +1203,17 @@ impl Db {
     /// Forgets studies of the list (gone from the archive), or the whole list when `study_ids` is empty.
     pub fn forget_views(&self, user: i64, study_ids: &[String]) -> Result<(), AppError> {
         let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
         if study_ids.is_empty() {
-            conn.prepare_cached("DELETE FROM recent_views WHERE user_id = ?1")?.execute(params![user])?;
+            tx.prepare_cached("DELETE FROM recent_views WHERE user_id = ?1")?.execute(params![user])?;
         }
-        for id in study_ids {
-            conn.prepare_cached("DELETE FROM recent_views WHERE user_id = ?1 AND study_id = ?2")?
-                .execute(params![user, id])?;
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM recent_views WHERE user_id = ?1 AND study_id = ?2")?;
+            for id in study_ids {
+                delete.execute(params![user, id])?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1514,12 +1544,15 @@ impl Db {
                 let mut studies: Vec<String> = json_list(stored);
                 if !studies.iter().any(|s| s == study) && studies.len() < MAX_UPLOAD_LINK_STUDIES {
                     studies.push(study.to_string());
+                    tx.prepare_cached("UPDATE upload_links SET studies = ?2 WHERE id = ?1")?
+                        .execute(params![id, list_json(&studies)])?;
                 }
-                tx.execute(
-                    "UPDATE upload_links SET files_received = files_received + 1, last_upload_at = ?2, studies = ?3
-                     WHERE id = ?1",
-                    params![id, now, list_json(&studies)],
-                )?;
+                // The list (up to 500 IDs) is only written again when it changes: a CD is thousands
+                // of files of the same few studies.
+                tx.prepare_cached(
+                    "UPDATE upload_links SET files_received = files_received + 1, last_upload_at = ?2 WHERE id = ?1",
+                )?
+                .execute(params![id, now])?;
             }
             None => {
                 tx.execute(

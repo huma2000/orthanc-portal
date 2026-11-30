@@ -149,8 +149,8 @@ async fn round(
     };
     for _ in 0..BATCHES_PER_ROUND {
         let page = orthanc.get_json(&format!("/changes?since={since}&limit={BATCH}")).await?;
-        let changes = page["Changes"].as_array().cloned().unwrap_or_default();
-        for change in &changes {
+        let changes: &[Value] = page["Changes"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for change in changes {
             if change["ChangeType"].as_str() == Some("StableStudy") {
                 if let Some(id) = change["ID"].as_str().filter(|id| is_valid_orthanc_id(id)) {
                     forward_study(state, server, orthanc, rules, id).await;
@@ -187,7 +187,8 @@ pub struct StudyFacts {
 async fn facts(orthanc: &OrthancClient, id: &str, need_aet: bool) -> Result<StudyFacts, AppError> {
     let study = orthanc.get_json(&format!("/studies/{id}")).await?;
     let series = orthanc.get_json(&format!("/studies/{id}/series")).await?;
-    let series = series.as_array().cloned().unwrap_or_default();
+    // Borrowed, not copied: each series lists the IDs of all its images.
+    let series: &[Value] = series.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut modalities: Vec<String> = series
         .iter()
         .filter_map(|s| s["MainDicomTags"]["Modality"].as_str())
@@ -361,7 +362,7 @@ fn notify(state: &AppState, rule: &ForwardRule, id: &str, study: &StudyFacts, se
         link,
         lang: settings.language,
         // Named only when there are several servers.
-        server: if settings.servers().len() > 1 { server.label.as_str() } else { "" },
+        server: if !settings.orthanc_servers.is_empty() { server.label.as_str() } else { "" },
     }
     .email();
     let (state, to, id) = (state.clone(), rule.notify.clone(), id.to_string());

@@ -153,8 +153,8 @@ pub async fn raw(
     if !is_readable_path(&q.path) {
         return Err(AppError::BadRequest("Give an address such as /patients or /tools/labels (no files)".into()));
     }
-    let text = state.orthancs.chosen(&user, &chosen)?.get_text(&q.path).await?;
-    let text: String = text.chars().take(2_000_000).collect();
+    // At most 2 MB is read: `/instances` of a big archive alone is tens of megabytes.
+    let (text, _) = state.orthancs.chosen(&user, &chosen)?.get_text_capped(&q.path, 2 * 1024 * 1024).await?;
     state.db.audit(&user.username, "orthanc_api_read", &q.path);
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }
@@ -339,25 +339,16 @@ pub async fn orthanc_log_download(
         return Err(AppError::NotFound);
     }
     let wanted = q.file.clone();
-    let (name, bytes) = tokio::task::spawn_blocking(move || -> AppResult<(String, Vec<u8>)> {
+    let (name, path) = tokio::task::spawn_blocking(move || -> AppResult<(String, std::path::PathBuf)> {
         let files = log_files(&dir)?;
         let file = pick_log(&files, wanted.as_deref())?.ok_or(AppError::NotFound)?;
-        let bytes =
-            std::fs::read(&file.path).map_err(|e| AppError::BadRequest(format!("Cannot read {}: {e}", file.name)))?;
-        Ok((file.name.clone(), bytes))
+        Ok((file.name.clone(), file.path.clone()))
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))??;
     state.db.audit(&user.username, "orthanc_log_download", &name);
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.txt\"")),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-        ],
-        bytes,
-    )
-        .into_response())
+    // Streamed from the disk: a verbose log can be gigabytes.
+    crate::util::file_download(&path, (), "text/plain; charset=utf-8", &format!("{name}.txt")).await
 }
 
 /// The log folder of the chosen server (checked like the server itself).

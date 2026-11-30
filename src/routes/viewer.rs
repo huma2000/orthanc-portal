@@ -345,7 +345,7 @@ async fn merged_study_search(
     }))
     .await;
     let mut studies: Vec<Value> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut first_error = None;
     let mut answered = false;
     for (server, result) in answers {
@@ -353,11 +353,10 @@ async fn merged_study_search(
             Ok(list) => {
                 answered = true;
                 for study in list {
-                    let uid = study["0020000D"]["Value"][0].as_str().unwrap_or_default().to_string();
-                    if !uid.is_empty() && seen.contains(&uid) {
+                    let uid = study["0020000D"]["Value"][0].as_str().unwrap_or_default();
+                    if !uid.is_empty() && !seen.insert(uid.to_string()) {
                         continue;
                     }
-                    seen.push(uid);
                     studies.push(study);
                 }
             }
@@ -440,9 +439,21 @@ async fn belongs_to_study(
             series: Some(series.clone()),
             instance: Some(sharing::WHOLE_SERIES.into()),
         };
+        // The frames of a series arrive many at once: the first lists the series, the others wait
+        // for that list (and find their image in it) rather than each listing it again.
+        let _listing = state.guest_members.listing(share_id, &listed).await;
+        if state.guest_members.knows(share_id, member, now) {
+            return Ok(true);
+        }
         if !state.guest_members.knows(share_id, &listed, now) {
             let query = json!({ "StudyInstanceUID": member.study, "SeriesInstanceUID": series });
-            let found = orthanc.find(&json!({ "Level": "Instance", "Query": query, "Expand": true })).await?;
+            // Only the main tags (the SOPInstanceUID is one of them), not everything Orthanc keeps
+            // about each image: a series can have thousands. (`ResponseContent`: Orthanc 1.12.5.)
+            let found = orthanc
+                .find(&json!({
+                    "Level": "Instance", "Query": query, "Expand": true, "ResponseContent": ["MainDicomTags"],
+                }))
+                .await?;
             if found.is_empty() {
                 return Ok(false); // the series is not part of the study
             }

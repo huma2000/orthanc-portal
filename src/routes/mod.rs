@@ -501,7 +501,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let is_ohif = ["/ohif", "/stone-webviewer", "/volview", "/wsi"]
         .iter()
-        .any(|root| path == *root || path.starts_with(&format!("{root}/")));
+        .any(|root| path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
     let is_branding_image = path.starts_with("/branding/");
     let is_api = path.starts_with("/api/");
     let is_data = is_data_path(path);

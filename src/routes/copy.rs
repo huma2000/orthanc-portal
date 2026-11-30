@@ -101,11 +101,20 @@ pub async fn start_copy(
     delete: bool,
 ) -> AppResult<(i64, u64)> {
     let summary = StudySummary::from_orthanc(&source.get_json(&format!("/studies/{}", study.id)).await?);
+    // The IDs of the images, from the study's series (each lists its images by ID): much smaller
+    // than `/studies/{id}/instances`, which gives every tag of every image (megabytes for a CT).
     let images: Vec<String> = source
-        .get_json(&format!("/studies/{}/instances", study.id))
+        .get_json(&format!("/studies/{}/series", study.id))
         .await?
         .as_array()
-        .map(|list| list.iter().filter_map(|i| i["ID"].as_str().map(str::to_string)).collect())
+        .map(|series| {
+            series
+                .iter()
+                .filter_map(|s| s["Instances"].as_array())
+                .flatten()
+                .filter_map(|i| i.as_str().filter(|id| crate::util::is_valid_orthanc_id(id)).map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     if images.is_empty() {
         return Err(AppError::BadRequest("This study has no images to copy".into()));
@@ -151,11 +160,12 @@ struct Copy {
 }
 
 impl Copy {
-    async fn run(self, username: String, label: String) {
+    async fn run(mut self, username: String, label: String) {
         let total = self.images.len() as u64;
+        let images = std::mem::take(&mut self.images);
         let (source, target, id) = (&self.source, &self.target, self.transfer_id);
         let mut first_error: Option<String> = None;
-        let mut outcomes = stream::iter(self.images.clone())
+        let mut outcomes = stream::iter(images)
             .map(|image| {
                 let (source, target) = (source.clone(), target.clone());
                 async move { copy_image(&source, &target, &image).await }

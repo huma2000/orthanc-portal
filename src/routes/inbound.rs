@@ -578,6 +578,32 @@ pub async fn file(
         Ok(result) => {
             let study = result["ParentStudy"].as_str().unwrap_or_default().to_string();
             let is_new = !study.is_empty() && !link.studies.contains(&study);
+            // The file was let in for the StudyInstanceUID read above. Orthanc reads it with its own
+            // DICOM parser: check it filed the file under that same study (once per study of the
+            // link), so a file crafted to read differently cannot add images to a study already in
+            // the archive. When it did not, an image Orthanc just stored is removed again.
+            if is_new {
+                let filed = match filed_under(&orthanc, &study, &uid).await {
+                    Ok(filed) => filed,
+                    Err(e) => {
+                        let _ = state.db.refund_upload_bytes(link.id, length);
+                        return Err(e);
+                    }
+                };
+                if !filed {
+                    if result["Status"].as_str() == Some("Success") {
+                        if let Some(instance) = result["ID"].as_str().filter(|i| crate::util::is_valid_orthanc_id(i)) {
+                            let _ = orthanc.delete(&format!("/instances/{instance}")).await;
+                        }
+                    }
+                    state.db.audit(
+                        &format!("sender-{}", link.id),
+                        "upload_link_refused",
+                        &format!("#{}: Orthanc filed a file of study {uid} under another study ({study})", link.id),
+                    );
+                    return refuse("already_in_archive");
+                }
+            }
             state.db.record_upload_file(link.id, (!study.is_empty()).then_some(study.as_str()), now)?;
             if is_new {
                 let settings = state.settings.get();
@@ -603,6 +629,15 @@ pub async fn file(
             Err(e)
         }
     }
+}
+
+/// Is the study Orthanc filed a file under (`study`, its ID) the one with the StudyInstanceUID `uid`?
+async fn filed_under(orthanc: &crate::orthanc::OrthancClient, study: &str, uid: &str) -> AppResult<bool> {
+    if !crate::util::is_valid_orthanc_id(study) {
+        return Ok(false);
+    }
+    let found = orthanc.get_json(&format!("/studies/{study}")).await?;
+    Ok(found["MainDicomTags"]["StudyInstanceUID"].as_str().map(str::trim) == Some(uid))
 }
 
 /// How much of a file is read, at most, to find its StudyInstanceUID (it is near the start).

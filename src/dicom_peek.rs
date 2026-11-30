@@ -78,13 +78,41 @@ impl Reader<'_> {
         }
         let vr = self.take(2)?;
         let vr = [vr[0], vr[1]];
-        if !vr.iter().all(u8::is_ascii_uppercase) {
-            return Err(Stop::Bad);
-        }
+        // Only the VRs of the standard. An unknown one is read with a 2-byte length here, but other
+        // readers (Orthanc's DCMTK) may take it as a 4-byte one: from there the two would see
+        // different elements, and a crafted file could show this check one StudyInstanceUID and
+        // Orthanc another. Such a file is refused instead.
         let long = matches!(
             &vr,
             b"OB" | b"OW" | b"OF" | b"SQ" | b"UT" | b"UN" | b"UC" | b"UR" | b"OD" | b"OL" | b"OV" | b"SV" | b"UV"
         );
+        let short = matches!(
+            &vr,
+            b"AE"
+                | b"AS"
+                | b"AT"
+                | b"CS"
+                | b"DA"
+                | b"DS"
+                | b"DT"
+                | b"FL"
+                | b"FD"
+                | b"IS"
+                | b"LO"
+                | b"LT"
+                | b"PN"
+                | b"SH"
+                | b"SL"
+                | b"SS"
+                | b"ST"
+                | b"TM"
+                | b"UI"
+                | b"UL"
+                | b"US"
+        );
+        if !long && !short {
+            return Err(Stop::Bad);
+        }
         let length = if long {
             self.take(2)?;
             self.u32()?
@@ -288,5 +316,9 @@ pub mod tests {
         assert_eq!(study_uid(&bad_uid), Peek::Unreadable, "a wildcard is not a UID");
         let deflated = file(DEFLATED, &element(0x0020, 0x000D, b"UI", UID.as_bytes()));
         assert_eq!(study_uid(&deflated), Peek::Unreadable);
+        // An unknown VR could be read with another length by Orthanc: refused.
+        let mut odd = element(0x0010, 0x0020, b"ZZ", b"P-001");
+        odd.extend(element(0x0020, 0x000D, b"UI", UID.as_bytes()));
+        assert_eq!(study_uid(&file("1.2.840.10008.1.2.1", &odd)), Peek::Unreadable, "unknown VR");
     }
 }
