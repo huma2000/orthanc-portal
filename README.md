@@ -342,7 +342,7 @@ screens whose changes apply at once.
 | **Network & sharing > Network** | Intranet address, enable/disable the internet listener (invitation links only) and its address, optional fixed public address for Weasis |
 | **Network & sharing > Share links** | **The public address of the share links** (your Cloudflare hostname; sharing stays off until it is set), the default and maximum validity (hours) and the default and maximum number of ZIP downloads |
 | **Network & sharing > Email** | The mail server that sends share invitations (optional): server, port, encryption (STARTTLS / TLS / none), sign-in with a user name and password (write-only) or **Microsoft 365 OAuth 2.0** (tenant, client ID, client secret: write-only), sender address, a text added at the end of every email, and **Send a test email** |
-| **Security & roles > Sessions and sign-in security** | Session length, Weasis link validity, failed sign-ins before lockout, lockout length, secure-cookie mode, how long to keep the audit log (0 = forever) |
+| **Security & roles > Sessions and sign-in security** | Session length, Weasis link validity, failed sign-ins before lockout, lockout length, secure-cookie mode, how long to keep the audit log (default 15 days, 0 = forever) |
 | **Security & roles > Roles** | The role shortcuts offered in the user form (add, rename, change permissions, restore defaults) |
 | **Users** | Accounts, permissions, enable/disable, password reset |
 | **DICOM nodes** | Remote DICOM systems Orthanc sends studies to: add, edit (with a description shown to the staff), delete, **Test** (DICOM ping) |
@@ -1159,8 +1159,8 @@ Operational advice:
   per-link lock still holds, but the per-address lock and the addresses in the audit log would not).
 * `portal.db` holds the Orthanc password: restrict access to it and to its backups.
 * Sessions and tokens live in memory: restarting the portal signs everybody out.
-* The audit log grows over time: set *Keep the audit log for (days)* in Settings if your policy allows deleting
-  old entries (the default keeps everything).
+* The audit log and the finished transfers are kept **15 days** by default, then deleted automatically. If your
+  policy asks for a longer record, raise *Keep the audit log for (days)* in Settings (0 = keep everything).
 * There is no per-study access control for staff: every user with `read` sees every study **of the Orthanc
   servers their account may use** (section 5). The server check is made on every request: a study of another
   server answers 404, its searches skip it, and the viewers never read it. Guests see only the study they were

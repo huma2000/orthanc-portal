@@ -163,6 +163,11 @@ impl fmt::Debug for Secret {
 /// (see `util::ResourceRef`).
 pub const MAIN_SERVER: &str = "main";
 
+/// How many days the audit log and finished transfers are kept until an administrator chooses
+/// otherwise (Settings > Security & roles; 0 = keep everything). Without a limit both tables grow
+/// for ever: every uploaded file is one line of the audit log.
+pub const DEFAULT_AUDIT_RETENTION_DAYS: u64 = 15;
+
 /// At most this many Orthanc servers besides the default one.
 pub const MAX_EXTRA_SERVERS: usize = 7;
 
@@ -508,7 +513,8 @@ pub struct Settings {
     pub login_max_failures: u32,
     /// Minutes an account stays locked.
     pub login_lockout_minutes: u64,
-    /// Days to keep the audit log and finished transfers. 0 = keep everything.
+    /// Days to keep the audit log and finished transfers (default [`DEFAULT_AUDIT_RETENTION_DAYS`]).
+    /// 0 = keep everything.
     pub audit_retention_days: u64,
 
     // ---- Search ------------------------------------------------------------------
@@ -1102,7 +1108,7 @@ impl Settings {
             cookie_secure: CookieSecure::Auto,
             login_max_failures: 5,
             login_lockout_minutes: 5,
-            audit_retention_days: 0,
+            audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
             modality_buttons: default_modality_buttons(),
             weasis_enabled: true,
             ohif: OhifMode::Auto,
@@ -2165,6 +2171,17 @@ mod tests {
     fn the_defaults_are_valid() {
         assert!(Settings::defaults().validate().is_ok());
         assert_eq!(Settings::defaults().visible_modality_buttons().len(), 9);
+    }
+
+    /// The audit log is kept 15 days unless an administrator chose otherwise; a saved value
+    /// (0 = keep everything included) is kept as it is.
+    #[test]
+    fn the_audit_log_is_kept_15_days_by_default() {
+        assert_eq!(Settings::defaults().audit_retention_days, 15);
+        let saved = |json: &str| Settings::merged_with_stored(Settings::defaults(), Some(json.into()));
+        assert_eq!(saved(r#"{"audit_retention_days": 0}"#).audit_retention_days, 0);
+        assert_eq!(saved(r#"{"audit_retention_days": 90}"#).audit_retention_days, 90);
+        assert_eq!(saved(r#"{"portal_name": "Clinic"}"#).audit_retention_days, 15, "never saved: the default");
     }
 
     /// Modality buttons: codes are tidied up, hidden ones are not offered, bad ones are refused.

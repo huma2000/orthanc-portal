@@ -4207,7 +4207,7 @@ const SETTINGS_FIELDS = {
     { key: "weasis_token_minutes", label: "Weasis link validity (minutes)", type: "number", min: 5, max: 1440 },
     { key: "login_max_failures", label: "Failed sign-ins before lockout", type: "number", min: 3, max: 20 },
     { key: "login_lockout_minutes", label: "Lockout duration (minutes)", type: "number", min: 1, max: 1440 },
-    { key: "audit_retention_days", label: "Keep the audit log for (days)", type: "number", min: 0, max: 3650, hint: "0 = keep everything. Older audit entries and finished transfers are deleted automatically." },
+    { key: "audit_retention_days", label: "Keep the audit log for (days)", type: "number", min: 0, max: 3650, hint: "Default: 15 days. 0 = keep everything. Older audit entries and finished transfers are deleted automatically." },
     { key: "cookie_secure", label: "Secure cookie", type: "select", options: [["auto", "Automatic (only over HTTPS)"], ["always", "Always"], ["never", "Never"]], hint: "Automatic suits the intranet over HTTP plus Cloudflare over HTTPS." },
   ],
   viewers: [

@@ -24,7 +24,7 @@
   "/data/backups   or   D:\\Backups\\Portal": "/data/backups   o   D:\\Copias\\Portal",
   "/data/cd-viewer   or   D:\\CD-Viewer": "/data/cd-viewer   o   D:\\Visor-CD",
   "/var/log/orthanc   or   C:\\Program Files\\Orthanc Server\\Logs": "/var/log/orthanc   o   C:\\Program Files\\Orthanc Server\\Logs",
-  "0 = keep everything. Older audit entries and finished transfers are deleted automatically.": "0 = conservarlo todo. Las entradas de auditoría y las transferencias terminadas más antiguas se borran automáticamente.",
+  "Default: 15 days. 0 = keep everything. Older audit entries and finished transfers are deleted automatically.": "Por defecto: 15 días. 0 = conservarlo todo. Las entradas de auditoría y las transferencias terminadas más antiguas se borran automáticamente.",
   "0 = online viewing only. Running out of downloads never stops the online viewing: only the time does.": "0 = solo ver en línea. Agotar las descargas nunca impide ver en línea: solo el tiempo lo hace.",
   "0 minutes": "0 minutos",
   "1 image": "1 imagen",
