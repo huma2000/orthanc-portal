@@ -151,8 +151,15 @@ impl Reader<'_> {
 
     fn skip_value(&mut self, vr: [u8; 2], length: u32, depth: usize) -> Result<(), Stop> {
         if length == u32::MAX {
+            // An undefined-length UN holds items whose contents DICOM (CP-246) and Orthanc's DCMTK
+            // read as IMPLICIT VR, whatever the data set's own encoding: walking them any other way
+            // would let a crafted file show this check another StudyInstanceUID than Orthanc sees.
+            // Real files hardly ever have one before the UID, so such a file is refused outright.
+            if &vr == b"UN" {
+                return Err(Stop::Bad);
+            }
             // Undefined length: a sequence (or, in implicit VR, an element known to be one).
-            if &vr == b"SQ" || &vr == b"UN" || &vr == b"  " {
+            if &vr == b"SQ" || &vr == b"  " {
                 return self.skip_sequence(depth);
             }
             return Err(Stop::Bad); // encapsulated pixel data comes long after the UID
@@ -320,5 +327,19 @@ pub mod tests {
         let mut odd = element(0x0010, 0x0020, b"ZZ", b"P-001");
         odd.extend(element(0x0020, 0x000D, b"UI", UID.as_bytes()));
         assert_eq!(study_uid(&file("1.2.840.10008.1.2.1", &odd)), Peek::Unreadable, "unknown VR");
+        // An undefined-length UN whose item reads differently as explicit and implicit VR:
+        // `AE 00 00` is an empty AE here, but a 17729-byte length for DCMTK.
+        let mut un = Vec::new();
+        un.extend(0x0008u16.to_le_bytes());
+        un.extend(0x1115u16.to_le_bytes());
+        un.extend(b"UN\0\0");
+        un.extend(u32::MAX.to_le_bytes());
+        un.extend([0xFE, 0xFF, 0x00, 0xE0]);
+        un.extend(u32::MAX.to_le_bytes());
+        un.extend([0x08, 0x00, 0x16, 0x00, b'A', b'E', 0, 0]);
+        un.extend([0xFE, 0xFF, 0x0D, 0xE0, 0, 0, 0, 0]);
+        un.extend([0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+        un.extend(element(0x0020, 0x000D, b"UI", UID.as_bytes()));
+        assert_eq!(study_uid(&file("1.2.840.10008.1.2.1", &un)), Peek::Unreadable, "undefined-length UN");
     }
 }

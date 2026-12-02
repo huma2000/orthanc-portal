@@ -233,6 +233,7 @@ pub async fn update_user(
     }
     if req.reset_two_factor && (target.two_factor || target.totp_pending.is_some()) {
         state.db.disable_totp(id)?;
+        state.login_tickets.revoke_user(id);
         state.db.audit(&admin.username, "two_factor_reset", &target.username);
     }
 
@@ -247,6 +248,8 @@ pub async fn update_user(
             state.sessions.revoke_user(id);
         }
         state.weasis_tokens.revoke_user(id);
+        // A sign-in waiting for its second step was given for the old password (or the account).
+        state.login_tickets.revoke_user(id);
     }
 
     let updated = state.db.get_user(id)?.ok_or(AppError::NotFound)?;
@@ -284,6 +287,7 @@ pub async fn delete_user(
     state.db.delete_user(id)?;
     state.sessions.revoke_user(id);
     state.weasis_tokens.revoke_user(id);
+    state.login_tickets.revoke_user(id);
     state.db.audit(&admin.username, "user_deleted", &target.username);
     Ok(Json(json!({ "ok": true })))
 }

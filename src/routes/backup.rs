@@ -142,8 +142,10 @@ pub async fn download(State(state): State<AppState>, AuthUser(user): AuthUser) -
     let dir = crate::routes::export::export_dir(&state);
     std::fs::create_dir_all(&dir).map_err(|e| AppError::Internal(format!("cannot create {}: {e}", dir.display())))?;
     let temp = TempFile(dir.join(format!("backup-{}.db", &random_token()[..16])));
-    let (db, path) = (state.db.clone(), temp.0.clone());
-    tokio::task::spawn_blocking(move || db.backup_into(&path))
+    let db = state.db.clone();
+    // The worker owns the file until the copy is complete: if the browser goes away meanwhile, the
+    // copy (passwords included) is deleted once SQLite has closed it, not left behind.
+    let temp = tokio::task::spawn_blocking(move || db.backup_into(&temp.0).map(|()| temp))
         .await
         .map_err(|e| AppError::Internal(format!("backup task failed: {e}")))??;
     let name = backup_name(now_unix());

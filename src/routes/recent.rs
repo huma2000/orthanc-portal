@@ -70,7 +70,7 @@ pub async fn list(State(state): State<AppState>, AuthUser(user): AuthUser) -> Ap
             "Level": "Study",
             // A backslash-separated list of UIDs is DICOM's "any of".
             "Query": { "StudyInstanceUID": uids.join("\\") },
-            "Expand": true,
+            "ResponseContent": crate::routes::studies::STUDY_CONTENT,
             "RequestedTags": ["ModalitiesInStudy", "NumberOfStudyRelatedInstances", "NumberOfStudyRelatedSeries"],
             "Limit": uids.len() + 5,
         });

@@ -151,6 +151,23 @@ pub fn days_from_civil(year: i64, month: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Reads an answer from another server, at most `max` bytes of it, as it arrives: `Ok(None)` when it
+/// is bigger (what came so far is dropped, the rest is never read). A size limit checked only
+/// after `bytes()` would already have held the whole answer in memory.
+pub async fn read_capped(mut answer: reqwest::Response, max: usize) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if answer.content_length().is_some_and(|n| n > max as u64) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(answer.content_length().map_or(16 * 1024, |n| n as usize).min(max));
+    while let Some(chunk) = answer.chunk().await? {
+        if bytes.len() + chunk.len() > max {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
 /// A file the portal made for one answer (a patient CD, a backup copy): deleted when dropped,
 /// at the end of the download or on any failure on the way.
 pub struct TempFile(pub std::path::PathBuf);

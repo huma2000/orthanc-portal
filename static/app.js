@@ -280,9 +280,29 @@ function toastError(error) {
   toast(error.message || String(error), "error", 8000);
 }
 
+/**
+ * Forgets everything of the person who leaves (sign-out, or the session ended): on a shared
+ * computer the next person must not send the files still queued for upload (under their own
+ * session), nor see the previous one's upload list, searches or counts.
+ */
+function forgetUserState() {
+  clearThumbnails();
+  for (const item of upload.inFlight.keys()) if (item.xhr) item.xhr.abort();
+  upload.inFlight.clear();
+  upload.pending = [];
+  upload.next = 0;
+  upload.batches = [];
+  resetUploadStats();
+  searchMemory.studies = {};
+  searchMemory.series = {};
+  labelsCache = null;
+  Object.assign(totalStudies, { text: "...", servers: "", at: 0, title: "" });
+  try { history.replaceState(null, "", "/"); } catch { /* not available */ }
+}
+
 /** Back to the login form with an explanation. */
 function sessionExpired() {
-  clearThumbnails();
+  forgetUserState();
   state.user = null;
   state.notice = "Your session has ended. Please sign in again.";
   renderApp();
@@ -656,7 +676,7 @@ function showRecoveryCodes(codes) {
 }
 
 async function signOut() {
-  clearThumbnails();
+  forgetUserState();
   try { await api("POST", "/api/logout"); } catch { /* leaving anyway */ }
   state.user = null;
   state.notice = "";
@@ -1134,6 +1154,8 @@ function paintThumb(box, objectUrl) {
 
 /** Remembers a picture, forgetting the oldest ones beyond THUMB_CACHE_MAX (and freeing their memory). */
 function rememberThumb(url, objectUrl) {
+  const previous = thumbImages.get(url);
+  if (previous && previous !== objectUrl) URL.revokeObjectURL(previous); // replaced: freed
   thumbImages.set(url, objectUrl);
   while (thumbImages.size > THUMB_CACHE_MAX) {
     const [oldUrl, oldObject] = thumbImages.entries().next().value;
@@ -1153,21 +1175,36 @@ function cachedThumb(url) {
   return objectUrl;
 }
 
+/** Thumbnails being downloaded (URL -> promise): the same one asked twice is fetched once. */
+const thumbLoading = new Map();
+/** Changes when the cache is emptied (sign-out): a picture fetched before is then not kept. */
+let thumbGeneration = 0;
+
 /** Downloads one thumbnail. Resolves to an object URL, or "" when there is no preview. */
-async function loadThumb(url) {
-  if (thumbImages.has(url)) return cachedThumb(url);
-  try {
-    const response = await fetch(url, { credentials: "same-origin" });
-    if (response.ok) {
-      const objectUrl = URL.createObjectURL(await response.blob());
-      rememberThumb(url, objectUrl);
-      return objectUrl;
-    }
-    // 404 = the server says there is nothing to show: remember it. Other errors
-    // (session ended, server busy) are not remembered, so a later render retries.
-    if (response.status === 404) rememberThumb(url, "");
-  } catch { /* network problem: leave the placeholder */ }
-  return "";
+function loadThumb(url) {
+  if (thumbImages.has(url)) return Promise.resolve(cachedThumb(url));
+  if (thumbLoading.has(url)) return thumbLoading.get(url);
+  const generation = thumbGeneration;
+  const loading = (async () => {
+    try {
+      const response = await fetch(url, { credentials: "same-origin" });
+      if (generation !== thumbGeneration) return ""; // signed out meanwhile
+      if (response.ok) {
+        const blob = await response.blob();
+        if (generation !== thumbGeneration) return "";
+        const objectUrl = URL.createObjectURL(blob);
+        rememberThumb(url, objectUrl);
+        return objectUrl;
+      }
+      // 404 = the server says there is nothing to show: remember it. Other errors
+      // (session ended, server busy) are not remembered, so a later render retries.
+      if (response.status === 404) rememberThumb(url, "");
+    } catch { /* network problem: leave the placeholder */ }
+    return "";
+  })();
+  thumbLoading.set(url, loading);
+  loading.finally(() => { if (thumbLoading.get(url) === loading) thumbLoading.delete(url); });
+  return loading;
 }
 
 function queueThumb(box) {
@@ -1190,8 +1227,10 @@ function pumpThumbs() {
 
 /** Frees the pictures (sign-out, expired session). */
 function clearThumbnails() {
+  thumbGeneration++; // pictures still arriving belong to the previous session: not kept
   for (const objectUrl of thumbImages.values()) if (objectUrl) URL.revokeObjectURL(objectUrl);
   thumbImages.clear();
+  thumbLoading.clear();
   thumbQueue.length = 0;
 }
 
@@ -1214,6 +1253,8 @@ function thumb(kind, id, modality, small = false, size = 0) {
 
 /** Remembers what the user typed in each search form (and how the list is sorted) while they browse other pages. */
 const searchMemory = { studies: {}, series: {} };
+/** The "archive changed" listener of the search page on screen (see buildSearchView). */
+let searchArchiveListener = null;
 
 /** Settings > Search & labels, as sent by the server: columns, search boxes, live search, endless lists, labels. */
 const searchOptions = () => (state.user && state.user.features && state.user.features.search) || {};
@@ -1725,6 +1766,10 @@ function buildSearchView(cfg) {
   run(0); // show the most recent studies right away
   // After a delete / modify / anonymize, the list searches again (same filters, first page).
   const onChange = () => { if (results.isConnected) run(0); else window.removeEventListener("portal-archive-changed", onChange); };
+  // One search page at a time: the previous one's listener goes (it would otherwise keep that
+  // page's whole list of results in memory until the archive next changes).
+  if (searchArchiveListener) window.removeEventListener("portal-archive-changed", searchArchiveListener);
+  searchArchiveListener = onChange;
   window.addEventListener("portal-archive-changed", onChange);
   return h("div", { class: "view" },
     h("div", { class: "page-head" }, h("h1", null, cfg.title),
@@ -2269,6 +2314,7 @@ function fileDone(item) {
 function sendFile(item) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest(); // XHR (not fetch) because it reports upload progress
+    item.xhr = xhr; // so leaving can stop it (forgetUserState)
     xhr.open("POST", item.server && item.server !== "main" ? `/api/upload?server=${encodeURIComponent(item.server)}` : "/api/upload");
     xhr.setRequestHeader("X-Requested-With", "portal");
     xhr.setRequestHeader("Content-Type", "application/dicom");
@@ -2283,7 +2329,8 @@ function sendFile(item) {
         if (data && data.ParentStudy) { upload.studyIds.add(data.ParentStudy); b.studyIds.add(data.ParentStudy); }
       } else {
         failFile(item, translateMessage(data && data.error) || `HTTP ${xhr.status}`);
-        if (xhr.status === 401) { upload.pending = []; upload.next = 0; sessionExpired(); } // stop: we are signed out
+        // Stop: we are signed out (the login form is shown once, not again for each file).
+        if (xhr.status === 401) { upload.pending = []; upload.next = 0; if (state.user) sessionExpired(); }
       }
       fileDone(item);
       resolve();
@@ -2567,17 +2614,24 @@ function buildTransfersView() {
   const nodesLoaded = api("GET", "/api/modalities").then((list) => { nodes = new Map(list.map((n) => [n.id, n])); }).catch(() => {});
 
   let polling = null; // the quick follow-up of a running transfer
+  // Only the latest load draws and schedules the next one: loads started at the same time (the
+  // timer, the Refresh button, auto-refresh) would otherwise each start a chain that never stops.
+  let loadSeq = 0;
   async function load() {
+    const mine = ++loadSeq;
     clearTimeout(polling);
     try {
       await nodesLoaded;
       const rows = await api("GET", "/api/transfers");
+      if (mine !== loadSeq) return;
       container.replaceChildren(rows.length ? renderTransfers(rows) : h("div", { class: "empty" }, 'Nothing sent yet. Use "Send to..." on a study.'));
       // Follow a transfer closely while it is still in progress.
+      clearTimeout(polling);
       if (rows.some((r) => ["Pending", "Running", "Retry"].includes(r.state))) {
         polling = setTimeout(() => { if (document.body.contains(container)) load(); }, 3000);
       }
     } catch (e) {
+      if (mine !== loadSeq) return;
       container.replaceChildren(h("div", { class: "empty" }, e.message));
       toastError(e);
     }
@@ -3445,9 +3499,20 @@ function openAdvancedShare(reload) {
   }
   labelSelect.addEventListener("change", () => look());
   patientId.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); look(); } });
+  // What is shown must always be what will be shared: an ID changed after "Find" forgets the
+  // studies found, and only the answer to the LAST search counts (an older one arriving late
+  // would otherwise show, and share, another patient's studies).
+  let lookSeq = 0;
+  patientId.addEventListener("input", () => {
+    lookSeq++;
+    found = [];
+    next.disabled = true;
+    preview.replaceChildren();
+  });
 
   /** Shows which studies would be shared (the same search as the Studies page). */
   async function look() {
+    const mine = ++lookSeq;
     error.hidden = true;
     next.disabled = true;
     found = [];
@@ -3463,6 +3528,7 @@ function openAdvancedShare(reload) {
     preview.replaceChildren(h("div", { class: "loading" }, "Loading..."));
     try {
       const page = await api("GET", `/api/studies?${params}`);
+      if (mine !== lookSeq) return; // a newer search (or a changed ID) replaced this one
       found = page.items;
       if (!found.length) { preview.replaceChildren(h("p", { class: "muted" }, "No study found.")); return; }
       if (found.length > 50 || page.has_more) {
@@ -3476,6 +3542,7 @@ function openAdvancedShare(reload) {
         h("ul", null, found.slice(0, 10).map((s) => h("li", null, studyLine(s))), found.length > 10 ? h("li", null, t("and {n} more", { n: found.length - 10 })) : null));
       next.disabled = false;
     } catch (e) {
+      if (mine !== lookSeq) return;
       preview.replaceChildren();
       error.textContent = e.message;
       error.hidden = false;
@@ -5019,6 +5086,9 @@ function buildSettingsView() {
           if (password.value) body.orthanc_password = password.value;
           if (clearPassword.checked) body.clear_orthanc_password = true;
         }
+        // Which saved settings this page shows: if somebody else saved since, the server refuses
+        // (reload) instead of letting this form undo their changes.
+        if (doc && doc.revision) body.revision = doc.revision;
         try {
           doc = await api("PUT", "/api/admin/settings", body);
           const languageChanged = await refreshBrand();
@@ -5487,8 +5557,16 @@ async function openInstancesDialog(series) {
       fetch(`/api/instances/${image.id}/preview?width=1024`, { credentials: "same-origin" })
         .then(async (r) => {
           if (!r.ok) throw new Error(translateMessage((await r.json().catch(() => ({}))).error) || t("No picture for this image."));
-          const url = URL.createObjectURL(await r.blob());
-          picture.replaceChildren(h("img", { src: url, alt: t("Image {n}", { n: image.number || "" }) }));
+          const blob = await r.blob();
+          if (!picture.isConnected) return; // another image (or the tags) was shown meanwhile
+          // The object URL is let go once the picture is drawn: otherwise every image looked at
+          // stays in memory until the tab is closed (hundreds of a CT, a few hundred KB each).
+          const url = URL.createObjectURL(blob);
+          const img = h("img", { src: url, alt: t("Image {n}", { n: image.number || "" }) });
+          const release = () => URL.revokeObjectURL(url);
+          img.addEventListener("load", release, { once: true });
+          img.addEventListener("error", release, { once: true });
+          picture.replaceChildren(img);
         })
         .catch((e) => picture.replaceChildren(h("p", { class: "muted" }, e.message)));
     } else if (image.is_pdf) {

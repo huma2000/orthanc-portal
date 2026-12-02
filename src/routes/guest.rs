@@ -101,17 +101,16 @@ pub async fn unlock(
     let ip_limit = max_failures.saturating_mul(4);
     let not_valid = || AppError::BadRequest("The password is not correct, or the link is not valid.".into());
 
-    state.throttle.check(&ip_key)?;
+    state.guest_throttle.check(&ip_key)?;
     if !sharing::is_token_shape(&token) || req.password.chars().count() > 200 {
-        state.throttle.record_failure(&ip_key, ip_limit, lockout);
+        state.guest_throttle.record_failure(&ip_key, ip_limit, lockout);
         return Err(not_valid());
     }
     let Some(share) = state.db.get_share_by_token(&token)? else {
-        state.throttle.record_failure(&ip_key, ip_limit, lockout);
+        state.guest_throttle.record_failure(&ip_key, ip_limit, lockout);
         return Err(not_valid());
     };
     let share_key = format!("share:{}", share.id);
-    state.throttle.check(&share_key)?;
 
     let now = now_unix();
     if share.revoked_at.is_some() || share.copies_deleted {
@@ -121,27 +120,36 @@ pub async fn unlock(
         return Err(AppError::Gone("This link has expired.".into()));
     }
 
+    // Reserved before the (slow) password check: guesses sent all at once are held to the limit.
+    let attempt = state.guest_throttle.begin(&[(&ip_key, ip_limit), (&share_key, max_failures)], lockout)?;
     let guest = format!("guest-{}", share.id);
     let correct =
         auth::verify_password(Some(share.password_hash.clone()), sharing::normalize_password(&req.password)).await;
     if !correct {
-        state.throttle.record_failure(&share_key, max_failures, lockout);
-        state.throttle.record_failure(&ip_key, ip_limit, lockout);
+        attempt.failed();
         state.db.audit(&guest, "share_unlock_failed", &format!("ip={ip}"));
         return Err(AppError::BadRequest("The password is not correct.".into()));
     }
+    attempt.succeeded(&[&share_key]);
 
-    state.throttle.record_success(&share_key);
+    // The session ends when the link does (at most 12 hours: a forgotten tab does not stay open for days).
+    let ttl = (share.expires_at - now).clamp(60, 12 * 3600);
+    let session = state.share_sessions.issue(share.id, ttl, auth::MAX_SESSIONS_PER_USER);
+    // The link may have been given a new password, or revoked, while this one was being checked.
+    // Checked after issuing the session: a change made later ends it with the others.
+    let current = state.db.get_share(share.id)?;
+    if !current.is_some_and(|s| s.password_hash == share.password_hash && s.is_active(now_unix()) && !s.copies_deleted)
+    {
+        state.share_sessions.revoke(&session);
+        return Err(AppError::BadRequest("The password is not correct, or the link is not valid.".into()));
+    }
+
     state.db.record_share_access(share.id, now)?;
     state.db.audit(&guest, "share_unlock", &format!("ip={ip} ({})", share.label));
     // "Email me when it is opened": once, the first time.
     if share.notify_email.is_some() && state.db.first_open_notice(share.id)? {
         notify_creator(&state, &share, LinkEvent::Opened);
     }
-
-    // The session ends when the link does (at most 12 hours: a forgotten tab does not stay open for days).
-    let ttl = (share.expires_at - now).clamp(60, 12 * 3600);
-    let session = state.share_sessions.issue(share.id, ttl, auth::MAX_SESSIONS_PER_USER);
     let cookie = auth::share_cookie(&session, ttl as u64, auth::cookie_secure(&settings, &headers));
 
     let mut response = Json(json!({ "ok": true })).into_response();
@@ -154,13 +162,10 @@ pub async fn unlock(
 /// What the guest's page shows about one study of the link.
 async fn study_details(state: &AppState, study_id: &str) -> AppResult<Value> {
     let (orthanc, study_ref) = state.orthancs.resolve_stored(study_id)?;
-    let study_path = format!("/studies/{}", study_ref.id);
-    let series_path = format!("{study_path}/series");
-    let (study_json, series_json) = tokio::join!(orthanc.get_json(&study_path), orthanc.get_json(&series_path));
-    let study = StudySummary::from_orthanc(&study_json?);
-    let series_json = series_json?;
-    let mut series: Vec<SeriesSummary> =
-        series_json.as_array().map(|items| items.iter().map(SeriesSummary::from_orthanc).collect()).unwrap_or_default();
+    // The series without the ID of every image (only counted): see `studies::series_of_study`.
+    let (study_json, rows) = crate::routes::studies::series_of_study(&orthanc, &study_ref.id).await?;
+    let study = StudySummary::from_orthanc(&study_json);
+    let mut series: Vec<SeriesSummary> = rows.iter().map(SeriesSummary::from_orthanc).collect();
     series.sort_by_key(|s| s.series_number.parse::<i64>().unwrap_or(i64::MAX));
 
     let mut modalities: Vec<String> = series.iter().map(|s| s.modality.clone()).filter(|m| !m.is_empty()).collect();

@@ -94,7 +94,12 @@ impl StudySummary {
             study_description: text(&main["StudyDescription"]),
             accession_number: text(&main["AccessionNumber"]),
             modalities,
-            series_count: v["Series"].as_array().map(|a| a.len()),
+            // The list of its series when Orthanc sent it, otherwise the count it computed (a search
+            // that leaves the lists out: see `routes/studies.rs`).
+            series_count: v["Series"]
+                .as_array()
+                .map(|a| a.len())
+                .or_else(|| text(&requested["NumberOfStudyRelatedSeries"]).parse().ok()),
             instances_count: text(&requested["NumberOfStudyRelatedInstances"]).parse().ok(),
             referring_physician: text(&main["ReferringPhysicianName"]),
             requesting_physician: text(&main["RequestingPhysician"]),
@@ -156,7 +161,12 @@ impl SeriesSummary {
             description: text(&main["SeriesDescription"]),
             body_part: text(&main["BodyPartExamined"]),
             series_number: text(&main["SeriesNumber"]),
-            instances_count: v["Instances"].as_array().map(|a| a.len()).unwrap_or(0),
+            // The list of its images when Orthanc sent it, otherwise the count it computed.
+            instances_count: v["Instances"]
+                .as_array()
+                .map(|a| a.len())
+                .or_else(|| text(&v["RequestedTags"]["NumberOfSeriesRelatedInstances"]).parse().ok())
+                .unwrap_or(0),
             study: None,
             server: crate::settings::MAIN_SERVER.to_string(),
             servers: Vec::new(),

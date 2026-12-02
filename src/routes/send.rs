@@ -46,7 +46,8 @@ pub fn named_target(kind: &'static str, name: &str, cfg: &Value) -> ModalityNode
 
 /// Every destination one Orthanc server can send to (its DICOM nodes, and its peers / DICOMweb
 /// servers when switched on). Each server has its own: they are set in that Orthanc's configuration.
-pub async fn destinations(state: &AppState, orthanc: &OrthancClient) -> AppResult<Vec<ModalityNode>> {
+/// `server` is the key of that Orthanc server (descriptions are kept per server).
+pub async fn destinations(state: &AppState, orthanc: &OrthancClient, server: &str) -> AppResult<Vec<ModalityNode>> {
     let settings = state.settings.get();
     // The three lists are independent: asked at the same time.
     let peers = async {
@@ -67,11 +68,19 @@ pub async fn destinations(state: &AppState, orthanc: &OrthancClient) -> AppResul
     let mut nodes = nodes?;
     nodes.extend(peers.iter().map(|(name, cfg)| named_target("peer", name, cfg)));
     nodes.extend(servers.iter().map(|(name, cfg)| named_target("dicomweb", name, cfg)));
-    let descriptions = state.db.node_descriptions()?;
-    for node in &mut nodes {
-        node.description = descriptions.get(&node.id).cloned().unwrap_or_default();
-    }
+    describe_nodes(state, &mut nodes, server)?;
     Ok(nodes)
+}
+
+/// The descriptions of the DICOM nodes (Settings > DICOM nodes), saved under the node's alias on the
+/// default server and `key:alias` on the others (see `routes/settings.rs`). Peers and DICOMweb
+/// servers have none.
+pub fn describe_nodes(state: &AppState, nodes: &mut [ModalityNode], server: &str) -> AppResult<()> {
+    let descriptions = state.db.node_descriptions()?;
+    for node in nodes.iter_mut().filter(|n| n.kind == "dicom") {
+        node.description = descriptions.get(&crate::servers::compound(server, &node.id)).cloned().unwrap_or_default();
+    }
+    Ok(())
 }
 
 /// `?server=key`: whose destinations (the default server when absent).
@@ -90,7 +99,8 @@ pub async fn list_modalities(
     user.require(Permission::Send)?;
     let orthanc =
         if q.server.is_empty() { state.orthancs.default_for(&user)? } else { state.orthancs.get(&user, &q.server)? };
-    Ok(Json(destinations(&state, &orthanc).await?))
+    let server = if q.server.is_empty() { crate::settings::MAIN_SERVER } else { q.server.as_str() };
+    Ok(Json(destinations(&state, &orthanc, server).await?))
 }
 
 #[derive(Deserialize)]
@@ -142,9 +152,10 @@ pub(crate) async fn start_send(
 pub(crate) async fn find_destination(
     state: &AppState,
     orthanc: &OrthancClient,
+    server: &str,
     target: &str,
 ) -> AppResult<ModalityNode> {
-    destinations(state, orthanc)
+    destinations(state, orthanc, server)
         .await?
         .into_iter()
         .find(|n| n.id == target)
@@ -159,7 +170,7 @@ pub async fn send_study(
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Send)?;
     let (orthanc, study) = state.orthancs.resolve(&user, &id)?;
-    let node = find_destination(&state, &orthanc, &req.target).await?;
+    let node = find_destination(&state, &orthanc, &study.server, &req.target).await?;
     let (transfer_id, job_id) = start_send(&state, &user.username, Some(&user), &node, &study.compound()).await?;
     Ok(Json(json!({ "transfer_id": transfer_id, "job_id": job_id })))
 }
@@ -186,8 +197,8 @@ pub async fn send_many(
     }
     // One server sends them all, to one of its destinations.
     let raw: Vec<&str> = req.studies.iter().map(String::as_str).collect();
-    let (orthanc, _, _) = state.orthancs.resolve_together(&user, &raw)?;
-    let node = find_destination(&state, &orthanc, &req.target).await?;
+    let (orthanc, server, _) = state.orthancs.resolve_together(&user, &raw)?;
+    let node = find_destination(&state, &orthanc, &server, &req.target).await?;
     let (state, user, node) = (&state, &user, &node);
     let outcomes: Vec<(String, AppResult<(i64, String)>)> = stream::iter(req.studies.clone())
         .map(|id| async move {
@@ -265,8 +276,9 @@ pub async fn list_transfers(
                         runtime: Some(p.started.elapsed().as_secs_f64()),
                     },
                     None => {
-                        // Interrupted by a restart of the portal.
-                        let _ = db.set_transfer_final(t.id, "Unknown", None, "{}");
+                        // Interrupted by a restart of the portal; or it has just finished, and its
+                        // outcome (saved before it leaves RUNNING) is kept: shown at the next refresh.
+                        let interrupted = db.set_transfer_unknown(t.id).unwrap_or(false);
                         TransferView {
                             id: t.id,
                             study_uid: None,
@@ -275,8 +287,9 @@ pub async fn list_transfers(
                             username: t.username,
                             label: t.label,
                             target: t.target,
-                            state: "Unknown".into(),
-                            progress: 0,
+                            // "Running" keeps the page refreshing until the saved outcome shows.
+                            state: if interrupted { "Unknown" } else { "Running" }.into(),
+                            progress: if interrupted { 0 } else { 100 },
                             error: None,
                             instances: None,
                             failed: None,

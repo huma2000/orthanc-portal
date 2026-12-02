@@ -77,13 +77,24 @@ pub async fn public_info(State(state): State<AppState>) -> Json<Value> {
 
 // ---------------------------------------------------------------- settings
 
+/// A fingerprint of the saved settings (FNV-1a of their JSON): it changes with every save.
+fn revision(settings: &Settings) -> String {
+    let bytes = serde_json::to_vec(settings).unwrap_or_default();
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
 /// Settings + the state of the listeners + factory roles (for "Restore defaults").
 async fn settings_document(state: &AppState) -> Value {
     // The destinations come from Orthanc: asked while the listeners are looked at.
-    let (listeners, destinations) =
-        tokio::join!(state.listeners.status(), crate::routes::send::destinations(state, &state.orthanc));
+    let (listeners, destinations) = tokio::join!(
+        state.listeners.status(),
+        crate::routes::send::destinations(state, &state.orthanc, crate::settings::MAIN_SERVER)
+    );
     json!({
         "settings": state.settings.get().to_view(),
+        // Sent back with a save: a page loaded before somebody else saved cannot undo their changes.
+        "revision": revision(&state.settings.get()),
         "listeners": listeners,
         // true = the listening addresses are set by the environment (Docker): read-only here.
         "listeners_from_env": state.listeners_from_env,
@@ -122,6 +133,20 @@ pub async fn update_settings(
     // sequence below must not interleave with another save, or one would silently
     // overwrite the other's changes.
     let _one_at_a_time = state.admin_lock.lock().await;
+
+    // 0. The page sends every field of the form: when it was loaded before somebody else saved,
+    //    saving it would quietly undo their changes (roles and permissions included). The
+    //    revision it was given says which settings it shows. (A request without one, from a
+    //    script, patches only the fields it names.)
+    let mut patch = patch;
+    if let Some(sent) = patch.as_object_mut().and_then(|fields| fields.remove("revision")) {
+        if sent.as_str() != Some(revision(&state.settings.get()).as_str()) {
+            return Err(AppError::Conflict(
+                "Somebody else saved the settings after you opened this page. Reload the page and make your                  changes again (nothing was saved)."
+                    .into(),
+            ));
+        }
+    }
 
     // 1. Validate. Nothing has changed yet if this fails.
     let old = state.settings.get();
@@ -222,16 +247,19 @@ pub async fn update_settings(
         messages.push("The new session duration applies to the next sign-ins.".into());
     }
     // A (shorter) retention period takes effect now, not at the next daily clean-up.
+    // In the background: a long history takes a while to delete, and the save need not wait.
     if changed.iter().any(|k| k == "audit_retention_days") && new.audit_retention_days > 0 {
-        let cutoff = now_unix() - (new.audit_retention_days as i64) * 86_400;
-        if let Ok(removed) = state.db.purge_older_than(cutoff) {
-            if removed > 0 {
-                messages.push(format!(
-                    "{removed} audit and transfer records older than {} days were deleted.",
-                    new.audit_retention_days
-                ));
+        let days = new.audit_retention_days;
+        let cutoff = now_unix() - (days as i64) * 86_400;
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || match db.purge_older_than(cutoff) {
+            Ok(removed) if removed > 0 => {
+                tracing::info!("Deleted {removed} audit/transfer records older than {days} days")
             }
-        }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("audit clean-up failed: {e}"),
+        });
+        messages.push(format!("Audit and transfer records older than {days} days are being deleted."));
     }
 
     state.db.audit(&admin.username, "settings_updated", &changed.join(", "));

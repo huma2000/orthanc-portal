@@ -141,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
         login_tickets: TokenStore::default(),
         upload_sessions: TokenStore::default(),
         throttle: LoginThrottle::default(),
+        guest_throttle: LoginThrottle::default(),
         listeners: listeners.clone(),
         thumbs: ThumbnailCache::new(),
         branding,
@@ -182,21 +183,28 @@ async fn main() -> anyhow::Result<()> {
                 state.upload_sessions.purge_expired();
                 state.login_tickets.purge_expired();
                 state.throttle.purge_old();
+                state.guest_throttle.purge_old();
                 routes::shares::delete_ended_copies(&state).await;
                 routes::backup::backup_if_due(&state).await;
-                // The kept passwords of links that have expired are not needed any more.
-                if let Err(e) = state.db.forget_share_passwords(now_unix(), false) {
+                // The kept passwords of links that have expired are not needed any more (and none
+                // at all while keeping them is switched off: one written as it was switched off).
+                let all = !state.settings.get().share_keep_passwords;
+                if let Err(e) = state.db.forget_share_passwords(now_unix(), all) {
                     tracing::warn!("could not erase the passwords of expired share links: {e}");
                 }
 
                 let days = state.settings.get().audit_retention_days;
                 if days > 0 {
-                    match state.db.purge_older_than(now_unix() - (days as i64) * 86_400) {
-                        Ok(removed) if removed > 0 => {
+                    // Blocking work (possibly millions of rows the first time): off the async workers.
+                    let db = state.db.clone();
+                    let cutoff = now_unix() - (days as i64) * 86_400;
+                    match tokio::task::spawn_blocking(move || db.purge_older_than(cutoff)).await {
+                        Ok(Ok(removed)) if removed > 0 => {
                             tracing::info!("Deleted {removed} audit/transfer records older than {days} days")
                         }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("audit clean-up failed: {e}"),
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!("audit clean-up failed: {e}"),
+                        Err(e) => tracing::warn!("audit clean-up task failed: {e}"),
                     }
                 }
             }

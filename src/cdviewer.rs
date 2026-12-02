@@ -84,6 +84,9 @@ struct Download {
     error: Option<String>,
     /// (size, modification time) of a file already checked: not hashed again.
     verified: Option<(u64, i64)>,
+    /// The same for a file found NOT to be the right package: not hashed again on every CD and
+    /// every look at the settings, until it changes.
+    rejected: Option<(u64, i64)>,
 }
 
 static DOWNLOAD: Mutex<Option<Download>> = Mutex::new(None);
@@ -108,13 +111,15 @@ fn file_stamp(path: &std::path::Path) -> Option<(u64, i64)> {
 pub fn package_ready(state: &AppState) -> bool {
     let path = package_path(state);
     let Some(stamp) = file_stamp(&path) else { return false };
-    if download_state().verified == Some(stamp) {
+    let known = download_state();
+    if known.verified == Some(stamp) {
         return true;
     }
-    let ok = sha256_of_file(&path).is_some_and(|h| h == package_sha256());
-    if ok {
-        update(|d| d.verified = Some(stamp));
+    if known.rejected == Some(stamp) {
+        return false;
     }
+    let ok = sha256_of_file(&path).is_some_and(|h| h == package_sha256());
+    update(|d| if ok { d.verified = Some(stamp) } else { d.rejected = Some(stamp) });
     ok
 }
 

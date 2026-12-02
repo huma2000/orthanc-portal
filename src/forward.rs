@@ -185,21 +185,46 @@ pub struct StudyFacts {
 }
 
 async fn facts(orthanc: &OrthancClient, id: &str, need_aet: bool) -> Result<StudyFacts, AppError> {
-    let study = orthanc.get_json(&format!("/studies/{id}")).await?;
-    let series = orthanc.get_json(&format!("/studies/{id}/series")).await?;
-    // Borrowed, not copied: each series lists the IDs of all its images.
-    let series: &[Value] = series.as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut modalities: Vec<String> = series
-        .iter()
-        .filter_map(|s| s["MainDicomTags"]["Modality"].as_str())
+    // The study with its modalities (a tag Orthanc computes): one small answer, instead of the list
+    // of its series with the ID of every image (thousands for a CT) only to read "CT".
+    let study = orthanc.get_json(&format!("/studies/{id}?requested-tags=ModalitiesInStudy")).await?;
+    let mut modalities: Vec<String> = study["RequestedTags"]["ModalitiesInStudy"]
+        .as_str()
+        .unwrap_or_default()
+        .split('\\')
         .map(|m| m.trim().to_uppercase())
         .filter(|m| !m.is_empty())
         .collect();
+    if modalities.is_empty() {
+        // Not given (an older Orthanc): read from the series, as before.
+        let series = orthanc.get_json(&format!("/studies/{id}/series")).await?;
+        modalities = series
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| s["MainDicomTags"]["Modality"].as_str())
+            .map(|m| m.trim().to_uppercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+    }
     modalities.sort();
     modalities.dedup();
     let mut calling_aet = String::new();
     if need_aet {
-        let instance = series.iter().find_map(|s| s["Instances"].as_array()?.first()?.as_str().map(String::from));
+        // One image of the study: the first of the first series that has one (one series' list).
+        let mut instance = None;
+        for series in study["Series"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str)
+        {
+            if !is_valid_orthanc_id(series) {
+                continue;
+            }
+            let listed = orthanc.get_json(&format!("/series/{series}")).await?;
+            instance = listed["Instances"].as_array().and_then(|i| i.first()).and_then(Value::as_str).map(String::from);
+            if instance.is_some() {
+                break;
+            }
+        }
         if let Some(instance) = instance.filter(|i| is_valid_orthanc_id(i)) {
             calling_aet = orthanc
                 .get_text(&format!("/instances/{instance}/metadata/RemoteAET"))
@@ -286,6 +311,14 @@ async fn forward_study(
             return;
         }
     };
+    // An anonymized copy made for a share link is temporary (deleted with the link, on this server
+    // only): never sent anywhere, never announced. Known by its label, or (if the label could not
+    // be put) by the link that owns it.
+    let shared_copy = study.labels.iter().any(|l| l == crate::routes::shares::ANONYMIZED_LABEL)
+        || state.db.is_share_copy(id).unwrap_or(false);
+    if shared_copy {
+        return;
+    }
     for rule in rules.iter().filter(|r| matches(r, &study)) {
         if !rule.notify.is_empty() {
             notify(state, rule, id, &study, server);
@@ -303,14 +336,33 @@ async fn forward_study(
                 Some(key) => {
                     let target = state.orthancs.stored(key)?;
                     let study = ResourceRef { server: server.key.clone(), id: plain.clone() };
-                    let (transfer, _) =
-                        crate::routes::copy::start_copy(state, &who, orthanc.clone(), study, key, target, false)
+                    match crate::routes::copy::try_slot() {
+                        Ok(slot) => {
+                            let (transfer, _) = crate::routes::copy::start_copy(
+                                state,
+                                &who,
+                                orthanc.clone(),
+                                study,
+                                key,
+                                target,
+                                false,
+                                slot,
+                            )
                             .await?;
-                    Ok((transfer, format!("copy #{transfer}")))
+                            Ok((transfer, format!("copy #{transfer}")))
+                        }
+                        // Every copy slot is taken: the study waits for one in the background (the
+                        // rounds go on; the position in Orthanc's changes is already past it, so
+                        // refusing here would drop it for good).
+                        Err(_) => {
+                            queue_copy(state, &who, orthanc, study, key, target);
+                            Ok((0, "copy waiting for a free slot".into()))
+                        }
+                    }
                 }
                 // Sent by its server, to one of its destinations.
                 None => {
-                    let node = find_destination(state, orthanc, &rule.target).await?;
+                    let node = find_destination(state, orthanc, &server.key, &rule.target).await?;
                     start_send(state, &who, None, &node, id).await
                 }
             }
@@ -328,6 +380,34 @@ async fn forward_study(
             }
         }
     }
+}
+
+/// How long a copy started by a rule may wait for a free copy slot.
+const COPY_WAIT: Duration = Duration::from_secs(3600);
+
+/// Starts a rule's copy once a copy slot is free (see [`crate::routes::copy::wait_slot`]).
+fn queue_copy(
+    state: &AppState,
+    who: &str,
+    orthanc: &OrthancClient,
+    study: ResourceRef,
+    key: &str,
+    target: OrthancClient,
+) {
+    let (state, who, orthanc, key) = (state.clone(), who.to_string(), orthanc.clone(), key.to_string());
+    tokio::spawn(async move {
+        let label = study.compound();
+        let outcome = match tokio::time::timeout(COPY_WAIT, crate::routes::copy::wait_slot()).await {
+            Ok(Some(slot)) => crate::routes::copy::start_copy(&state, &who, orthanc, study, &key, target, false, slot)
+                .await
+                .map(|_| ()),
+            _ => Err(AppError::TooManyRequests("no copy slot became free within an hour".into())),
+        };
+        if let Err(e) = outcome {
+            tracing::warn!("{who}: study {label} could not be copied to {key}: {e}");
+            state.db.audit(&who, "auto_forward_failed", &format!("{label} -> server:{key}: {e}"));
+        }
+    });
 }
 
 /// Emails the rule's addresses about the study, once per study and rule, in the background (the

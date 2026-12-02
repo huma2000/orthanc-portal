@@ -278,10 +278,11 @@ function showPasswordForm() {
 }
 
 /** Loads the study and draws it. */
-async function showStudy() {
-  let data;
+/** Draws the study page. `prefetched`: the answer of /study already read (not asked again). */
+async function showStudy(prefetched) {
+  let data = prefetched;
   try {
-    data = await api("GET", `/api/share/${TOKEN}/study`);
+    if (!data) data = await api("GET", `/api/share/${TOKEN}/study`);
   } catch (e) {
     if (e.status === 401) return showPasswordForm(); // the session ended
     if (e.status === 410) return message("This link is no longer available", e.message);
@@ -406,7 +407,8 @@ function paintCountdown(downloads) {
 async function refreshDownloads() {
   try {
     const data = await api("GET", `/api/share/${TOKEN}/study`);
-    if (data.downloads.left !== (state.downloads && state.downloads.left)) await showStudy();
+    // Drawn from this answer: asking again would make the server read every shared study twice.
+    if (data.downloads.left !== (state.downloads && state.downloads.left)) await showStudy(data);
   } catch { /* the next tick of the page will show what is wrong */ }
 }
 
@@ -520,19 +522,22 @@ async function showUploader() {
   state.clockOffset = summary.now - Date.now() / 1000;
   state.expiresAt = summary.expires_at;
   const counts = { sent: 0, skipped: 0, existing: 0, failed: 0, bytes: 0 };
+  // Files to send; those before `next` are taken (an index: shift() on a list of a whole disc,
+  // tens of thousands of files, would move every remaining entry for each file sent).
   const queue = [];
-  let running = 0, stopped = "";
+  let next = 0, running = 0, stopped = "", unreadable = "";
 
   const progress = h("div", { class: "upload-summary", "aria-live": "polite" });
   const used = h("div", { class: "muted" });
   function paint() {
-    const waiting = queue.length + running;
+    const waiting = queue.length - next + running;
     progress.replaceChildren(
       h("div", null, h("b", null, t("{n} files sent", { n: counts.sent })), waiting ? ` · ${t("{n} to go", { n: waiting })}` : ""),
       counts.skipped ? h("div", { class: "muted" }, t("{n} files skipped (not DICOM images, or ZIP archives: that is normal for the programs on a CD)", { n: counts.skipped })) : null,
       counts.existing ? h("div", { class: "form-error" }, t("{n} files refused: they belong to a study the practice already has. Ask them how they want to receive it.", { n: counts.existing })) : null,
       counts.failed ? h("div", { class: "form-error" }, t("{n} files could not be sent", { n: counts.failed })) : null,
       stopped ? h("div", { class: "form-error" }, stopped) : null,
+      unreadable ? h("div", { class: "form-error" }, unreadable) : null,
       !waiting && counts.sent && !stopped ? h("div", { class: "notice" }, "Thank you: the files were received. You can send more, or close this page.") : null);
     used.textContent = t("Sent with this link so far: {used} of {max}.", { used: formatSize(summary.bytes + counts.bytes), max: formatSize(summary.max_bytes) });
   }
@@ -552,12 +557,15 @@ async function showUploader() {
       } else if ([401, 403, 410].includes(response.status)) {
         stopped = translateMessage(data.error) || t("This link cannot receive more.");
         queue.length = 0;
+        next = 0;
       } else counts.failed += 1;
     } catch { counts.failed += 1; }
   }
   function pump() {
-    while (running < 2 && queue.length) {
-      const file = queue.shift();
+    while (running < 2 && next < queue.length) {
+      const file = queue[next];
+      queue[next++] = null; // let the File go once taken
+      if (next >= queue.length) { queue.length = 0; next = 0; }
       running += 1;
       sendOne(file).finally(() => { running -= 1; paint(); pump(); });
     }
@@ -565,8 +573,9 @@ async function showUploader() {
   }
   function add(files) {
     if (stopped) return;
-    // Hidden system files of a folder (Thumbs.db, .DS_Store) are left out.
-    queue.push(...Array.from(files).filter((f) => f.size > 0 && !/^(\.|thumbs\.db$|desktop\.ini$)/i.test(f.name)));
+    // Hidden system files of a folder (Thumbs.db, .DS_Store) are left out. One push per file: a
+    // whole list spread into one call fails on a big folder (too many arguments).
+    for (const f of files) if (f.size > 0 && !/^(\.|thumbs\.db$|desktop\.ini$)/i.test(f.name)) queue.push(f);
     pump();
   }
 
@@ -581,7 +590,17 @@ async function showUploader() {
     fileInput, folderInput);
   zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("over"); });
   zone.addEventListener("dragleave", () => zone.classList.remove("over"));
-  zone.addEventListener("drop", async (e) => { e.preventDefault(); zone.classList.remove("over"); add(await droppedFiles(e.dataTransfer)); });
+  zone.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    zone.classList.remove("over");
+    try {
+      unreadable = "";
+      add(await droppedFiles(e.dataTransfer));
+    } catch (error) {
+      unreadable = t("These files could not be read: {error}", { error: error.message || String(error) });
+      paint();
+    }
+  });
 
   const remaining = h("b", { id: "share-remaining" });
   draw(h("section", { class: "share-card" },

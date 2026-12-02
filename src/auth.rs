@@ -79,10 +79,15 @@ fn hash_password_blocking(password: &str) -> Result<String, AppError> {
 
 /// Hashes a password without blocking the async runtime.
 pub async fn hash_password(password: String) -> AppResult<String> {
-    let _slot = HASH_GATE.acquire().await.map_err(|_| AppError::Internal("the hashing gate was closed".into()))?;
-    tokio::task::spawn_blocking(move || hash_password_blocking(&password))
-        .await
-        .map_err(|e| AppError::Internal(format!("hashing task failed: {e}")))?
+    let slot = HASH_GATE.acquire().await.map_err(|_| AppError::Internal("the hashing gate was closed".into()))?;
+    // The permit goes with the job: a blocking task cannot be stopped, so if the request is dropped
+    // meanwhile (the client went away), the hash still counts until it really ends.
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        hash_password_blocking(&password)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("hashing task failed: {e}")))?
 }
 
 /// A throw-away hash, verified when the username does not exist so that "unknown
@@ -92,8 +97,11 @@ static DUMMY_HASH: OnceLock<String> = OnceLock::new();
 /// Checks a password. `stored_hash = None` means "no such user": a dummy
 /// verification is still performed and the result is always `false`.
 pub async fn verify_password(stored_hash: Option<String>, password: String) -> bool {
-    let Ok(_slot) = HASH_GATE.acquire().await else { return false };
+    let Ok(slot) = HASH_GATE.acquire().await else { return false };
+    // The permit lives inside the job (see `hash_password`): without that, clients that start a
+    // check and hang up at once would each leave a ~19 MB Argon2 job running, with no limit.
     tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         let is_real = stored_hash.is_some();
         let hash = stored_hash.unwrap_or_else(|| {
             DUMMY_HASH.get_or_init(|| hash_password_blocking("dummy-password-for-timing").unwrap_or_default()).clone()
@@ -218,7 +226,43 @@ struct Attempts {
     failures: u32,
     locked_until: i64,
     last_failure: i64,
+    /// Attempts started and not finished yet (a password being checked). They count towards the
+    /// limit, so a burst of guesses sent at the same moment cannot all be checked before the first
+    /// failures are recorded.
+    in_flight: u32,
 }
+
+impl Attempts {
+    fn new(now: i64) -> Self {
+        Self { failures: 0, locked_until: 0, last_failure: now, in_flight: 0 }
+    }
+
+    /// Failures only count while they are recent: old typos are forgiven.
+    fn forget_old_failures(&mut self, now: i64, lockout_secs: i64) {
+        if now - self.last_failure > lockout_secs.max(900) {
+            self.failures = 0;
+        }
+    }
+
+    fn fail(&mut self, now: i64, max_failures: u32, lockout_secs: i64) {
+        self.forget_old_failures(now, lockout_secs);
+        self.failures += 1;
+        self.last_failure = now;
+        if self.failures >= max_failures {
+            self.locked_until = now + lockout_secs;
+            self.failures = 0; // a fresh series of attempts starts after the lockout
+        }
+    }
+
+    /// Nothing worth keeping: no failure, no lock, nothing in progress.
+    fn is_empty(&self, now: i64) -> bool {
+        self.failures == 0 && self.locked_until <= now && self.in_flight == 0
+    }
+}
+
+/// Most keys (user names, addresses, links) the throttle remembers at once. A flood of new
+/// addresses cannot grow it further: they are refused until old entries expire.
+const THROTTLE_MAX_KEYS: usize = 100_000;
 
 /// Slows down password guessing. Keyed by lower-cased user name AND by client address
 /// (`ip:<address>`, see [`ip_key`]), so one address cannot try thousands of different
@@ -226,6 +270,34 @@ struct Attempts {
 #[derive(Clone, Default)]
 pub struct LoginThrottle {
     inner: Arc<Mutex<HashMap<String, Attempts>>>,
+}
+
+fn locked_error(locked_until: i64, now: i64) -> AppError {
+    let minutes = (locked_until - now + 59) / 60;
+    AppError::TooManyRequests(format!("Too many failed attempts. Try again in {minutes} minute(s)."))
+}
+
+/// Makes room for a new key in a full map: drops what is no longer needed, then, if it is still
+/// full, the tenth of the entries whose last failure is the oldest (never a lock, never a check
+/// in progress). Refusing new keys instead would let a flood of addresses stop everybody else from
+/// signing in. `false` only when every entry is locked or busy (the new key is then refused).
+fn make_room(map: &mut HashMap<String, Attempts>, now: i64) -> bool {
+    if map.len() < THROTTLE_MAX_KEYS {
+        return true;
+    }
+    map.retain(|_, a| a.locked_until > now || a.in_flight > 0 || now - a.last_failure <= 900);
+    if map.len() >= THROTTLE_MAX_KEYS {
+        let mut idle: Vec<(i64, String)> = map
+            .iter()
+            .filter(|(_, a)| a.locked_until <= now && a.in_flight == 0)
+            .map(|(k, a)| (a.last_failure, k.clone()))
+            .collect();
+        idle.sort_unstable();
+        for (_, key) in idle.into_iter().take(THROTTLE_MAX_KEYS / 10) {
+            map.remove(&key);
+        }
+    }
+    map.len() < THROTTLE_MAX_KEYS
 }
 
 impl LoginThrottle {
@@ -238,49 +310,131 @@ impl LoginThrottle {
         let now = now_unix();
         if let Some(a) = self.map().get(&username.to_lowercase()) {
             if a.locked_until > now {
-                let minutes = (a.locked_until - now + 59) / 60;
-                return Err(AppError::TooManyRequests(format!(
-                    "Too many failed attempts. Try again in {minutes} minute(s)."
-                )));
+                return Err(locked_error(a.locked_until, now));
             }
         }
         Ok(())
+    }
+
+    /// Starts checking a password for these keys, each with its own limit (`(key, max failures)`).
+    /// Refused while one of them is locked, or while its recent failures plus the checks already
+    /// running reach its limit. The check and the reservation are one step, so guesses sent all at
+    /// once are held to the limit too. The [`Attempt`] ends with `failed()` or `succeeded()`; one
+    /// dropped on the way (the client hung up during the check) counts as a failure.
+    pub fn begin(&self, keys: &[(&str, u32)], lockout_secs: i64) -> AppResult<Attempt> {
+        let now = now_unix();
+        let keys: Vec<(String, u32)> = keys.iter().map(|(k, max)| (k.to_lowercase(), *max)).collect();
+        let mut map = self.map();
+        for (key, max) in &keys {
+            let Some(entry) = map.get_mut(key) else { continue };
+            if entry.locked_until > now {
+                return Err(locked_error(entry.locked_until, now));
+            }
+            entry.forget_old_failures(now, lockout_secs);
+            if entry.failures + entry.in_flight >= (*max).max(1) {
+                return Err(AppError::TooManyRequests(
+                    "Too many attempts at the same time. Try again in a moment.".into(),
+                ));
+            }
+        }
+        for (key, _) in &keys {
+            if !map.contains_key(key) && !make_room(&mut map, now) {
+                return Err(AppError::TooManyRequests("The portal is busy. Try again in a few minutes.".into()));
+            }
+        }
+        for (key, _) in &keys {
+            map.entry(key.clone()).or_insert_with(|| Attempts::new(now)).in_flight += 1;
+        }
+        drop(map);
+        Ok(Attempt { throttle: self.clone(), keys, lockout_secs, finished: false })
     }
 
     /// Counts a failed login; after `max_failures` in a row the account is locked
     /// for `lockout_secs` seconds (both values come from the settings).
     pub fn record_failure(&self, username: &str, max_failures: u32, lockout_secs: i64) {
         let now = now_unix();
+        let key = username.to_lowercase();
         let mut map = self.map();
-        let entry =
-            map.entry(username.to_lowercase()).or_insert(Attempts { failures: 0, locked_until: 0, last_failure: now });
-        // Failures only count while they are recent: old typos are forgiven.
-        if now - entry.last_failure > lockout_secs.max(900) {
-            entry.failures = 0;
+        if !map.contains_key(&key) && !make_room(&mut map, now) {
+            return; // full of other recent keys: a new one is refused by `begin` anyway
         }
-        entry.failures += 1;
-        entry.last_failure = now;
-        if entry.failures >= max_failures {
-            entry.locked_until = now + lockout_secs;
-            entry.failures = 0; // a fresh series of attempts starts after the lockout
-        }
-    }
-
-    pub fn record_success(&self, username: &str) {
-        self.map().remove(&username.to_lowercase());
+        map.entry(key).or_insert_with(|| Attempts::new(now)).fail(now, max_failures, lockout_secs);
     }
 
     /// Forgets old records so random usernames cannot grow the map forever.
     pub fn purge_old(&self) {
-        let cutoff = now_unix() - 3600;
-        self.map().retain(|_, a| a.last_failure > cutoff || a.locked_until > now_unix());
+        let now = now_unix();
+        let cutoff = now - 3600;
+        self.map().retain(|_, a| a.last_failure > cutoff || a.locked_until > now || a.in_flight > 0);
+    }
+}
+
+/// A password check in progress, reserved by [`LoginThrottle::begin`].
+pub struct Attempt {
+    throttle: LoginThrottle,
+    /// The keys and their limits.
+    keys: Vec<(String, u32)>,
+    lockout_secs: i64,
+    finished: bool,
+}
+
+impl Attempt {
+    /// The password was wrong: a failure for every key.
+    pub fn failed(mut self) {
+        self.finish(None);
+    }
+
+    /// The password was right: the reservation ends, and the keys of `clear` forget their failures
+    /// (the account or the link; not the address, which other people may share).
+    pub fn succeeded(mut self, clear: &[&str]) {
+        self.finish(Some(clear));
+    }
+
+    fn finish(&mut self, success: Option<&[&str]>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let now = now_unix();
+        let mut map = self.throttle.map();
+        for (key, max) in &self.keys {
+            let Some(entry) = map.get_mut(key) else { continue };
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            match success {
+                None => entry.fail(now, *max, self.lockout_secs),
+                Some(clear) if clear.iter().any(|c| c.eq_ignore_ascii_case(key)) => entry.failures = 0,
+                Some(_) => {}
+            }
+            if entry.is_empty(now) {
+                map.remove(key);
+            }
+        }
+    }
+}
+
+impl Drop for Attempt {
+    /// Dropped without an answer (the request was cancelled during the check): a failure, so
+    /// hanging up does not give free guesses.
+    fn drop(&mut self) {
+        self.finish(None);
     }
 }
 
 /// Throttle key of a client address. User names cannot contain `:` (see
-/// [`plausible_username`]), so these keys never collide with user names.
+/// [`plausible_username`]), so these keys never collide with user names. An IPv6 address counts
+/// by its /64 network (what one customer usually gets): otherwise each of its 2^64 addresses
+/// would be a new key with a fresh count.
 pub fn ip_key(ip: &str) -> String {
-    format!("ip:{ip}")
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => format!("ip:{v4}"),
+            None => {
+                let s = v6.segments();
+                format!("ip:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        _ => format!("ip:{ip}"),
+    }
 }
 
 // ===================================================================== cookies
@@ -340,11 +494,29 @@ pub fn is_cloudflare_request(headers: &HeaderMap) -> bool {
 /// Best-effort client address for the audit log and the throttles: the real visitor
 /// address given by Cloudflare when present, otherwise the TCP peer.
 pub fn client_ip(headers: &HeaderMap, peer: std::net::SocketAddr) -> String {
+    // The header is believed only from where a tunnel connector runs (this machine, or a private
+    // network such as Docker's): anybody reaching the internet listener directly could otherwise
+    // send any address, and get a fresh throttle count (and a new throttle entry) with each one.
+    if !is_private_peer(peer.ip()) {
+        return peer.ip().to_string();
+    }
     headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.chars().filter(|c| !c.is_control()).take(45).collect())
-        .unwrap_or_else(|| peer.ip().to_string())
+        .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+        .unwrap_or_else(|| peer.ip())
+        .to_string()
+}
+
+/// Loopback or a private network (RFC 1918, IPv6 unique-local and link-local).
+fn is_private_peer(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_private_peer(std::net::IpAddr::V4(v4)),
+            None => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+        },
+    }
 }
 
 // ============================================================ request guards (staff)
@@ -485,6 +657,51 @@ pub async fn ensure_initial_admin(db: &Db, boot: &Bootstrap) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guesses sent all at once are held to the limit, and an abandoned check counts as a failure.
+    #[test]
+    fn attempts_are_reserved_before_the_check() {
+        let throttle = LoginThrottle::default();
+        let first = throttle.begin(&[("alice", 2)], 60).unwrap();
+        let second = throttle.begin(&[("alice", 2)], 60).unwrap();
+        assert!(throttle.begin(&[("alice", 2)], 60).is_err(), "two checks running: the limit is reached");
+        drop(first); // the client hung up: a failure
+        second.failed();
+        assert!(throttle.check("alice").is_err(), "two failures: locked");
+        // A right password clears the account's failures, not the address's.
+        let ok = throttle.begin(&[("ip:10.0.0.1", 5), ("bob", 5)], 60).unwrap();
+        throttle.record_failure("bob", 5, 60);
+        ok.succeeded(&["bob"]);
+        assert!(!throttle.map().contains_key("bob"));
+    }
+
+    /// A map filled with recent failures of many addresses still takes a new key (the oldest idle
+    /// entries go), and a lock is never dropped to make room.
+    #[test]
+    fn a_full_throttle_still_lets_people_in() {
+        let throttle = LoginThrottle::default();
+        throttle.record_failure("locked", 1, 600);
+        for i in 0..THROTTLE_MAX_KEYS {
+            throttle.record_failure(&format!("ip:10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255), 99, 600);
+        }
+        let attempt = throttle.begin(&[("staff-member", 5)], 600).expect("room is made");
+        attempt.succeeded(&["staff-member"]);
+        assert!(throttle.check("locked").is_err(), "the lock survived");
+        assert!(throttle.map().len() < THROTTLE_MAX_KEYS);
+    }
+
+    /// The Cloudflare header is only believed from a private network; IPv6 counts per /64.
+    #[test]
+    fn client_addresses() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", "203.0.113.7".parse().unwrap());
+        assert_eq!(client_ip(&headers, "172.18.0.5:5000".parse().unwrap()), "203.0.113.7");
+        assert_eq!(client_ip(&headers, "198.51.100.1:5000".parse().unwrap()), "198.51.100.1", "spoofed");
+        headers.insert("cf-connecting-ip", "not an address".parse().unwrap());
+        assert_eq!(client_ip(&headers, "127.0.0.1:5000".parse().unwrap()), "127.0.0.1");
+        assert_eq!(ip_key("2001:db8:1:2:aaaa::1"), ip_key("2001:db8:1:2:bbbb::9"));
+        assert_eq!(ip_key("::ffff:10.0.0.1"), "ip:10.0.0.1");
+    }
 
     /// Changing one's own password keeps the session in use and ends all the others.
     #[test]

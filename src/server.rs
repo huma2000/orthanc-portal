@@ -151,7 +151,18 @@ impl ListenerManager {
 
     /// Brings the listeners in line with the settings. On failure nothing is left
     /// half-changed: the intranet listener is restored if the remote one fails.
+    ///
+    /// Runs in a task of its own: moving a listener stops the old one before the new address is
+    /// bound, and if the request that asked for it were dropped in between (the browser closed),
+    /// nothing would put the old one back. The task always finishes, restoring it on failure.
     pub async fn apply(&self, state: &AppState, settings: &Settings) -> Result<Vec<String>, AppError> {
+        let (manager, state, settings) = (self.clone(), state.clone(), settings.clone());
+        tokio::spawn(async move { manager.apply_now(&state, &settings).await })
+            .await
+            .map_err(|e| AppError::Internal(format!("the listener task failed: {e}")))?
+    }
+
+    async fn apply_now(&self, state: &AppState, settings: &Settings) -> Result<Vec<String>, AppError> {
         let mut slots = self.slots.lock().await;
         let wanted_full = settings.bind_addr.clone();
         let wanted_remote = settings.remote_enabled.then(|| settings.remote_bind_addr.clone());

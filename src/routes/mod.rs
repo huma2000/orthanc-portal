@@ -103,6 +103,9 @@ pub enum Audience {
     Guest,
 }
 
+/// Largest body of "Add a series" (up to 50 files, base64-encoded in JSON).
+const ADD_SERIES_MAX_BYTES: usize = 100 * 1024 * 1024;
+
 /// Creates the router of one listener.
 pub fn router(state: AppState, audience: Audience) -> Router {
     match audience {
@@ -192,9 +195,11 @@ fn staff_router(state: AppState) -> Router {
         .route("/series/{id}/move", post(manage::move_series))
         .route("/studies/{id}/anonymize", post(manage::anonymize_study))
         .route("/series/{id}/anonymize", post(manage::anonymize_series))
+        // A few PDF reports or pictures, base64 in one JSON body: a fixed cap of its own (the whole
+        // body is read before it is checked), and the upload limit of the settings when lower.
         .route(
             "/studies/{id}/add-series",
-            post(manage::add_series).layer(DefaultBodyLimit::disable()).layer(add_series_guard),
+            post(manage::add_series).layer(DefaultBodyLimit::max(ADD_SERIES_MAX_BYTES)).layer(add_series_guard),
         )
         .route("/jobs/{id}", get(manage::job_status))
         // --- query / retrieve, worklists ---
@@ -310,9 +315,25 @@ fn guest_router(state: AppState) -> Router {
         .route("/static/share.js", get(|headers: HeaderMap| serve_static(&SHARE_JS, headers)))
         .nest("/api", api)
         .layer(Extension(Audience::Guest))
+        .layer(middleware::from_fn(hide_upstream_details))
         .layer(middleware::from_fn(same_origin_only))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// The internet side never tells why Orthanc failed: those explanations are written for the
+/// administrator (the account the portal uses, addresses inside the network, Orthanc's own words).
+/// They are in the log (see `error.rs`); a guest gets one plain sentence.
+async fn hide_upstream_details(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response.status() != StatusCode::BAD_GATEWAY {
+        return response;
+    }
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "error": "The image server is not available right now. Please try again later." })),
+    )
+        .into_response()
 }
 
 /// Safety net of the intranet listener: a request carrying Cloudflare's headers reached it

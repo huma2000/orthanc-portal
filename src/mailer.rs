@@ -234,7 +234,13 @@ async fn oauth_token(settings: &Settings) -> Result<String, String> {
         format!("The portal could not reach Microsoft to sign in to the mail server ({url}): {e}")
     })?;
     let status = answer.status();
-    let body: serde_json::Value = answer.json().await.unwrap_or_default();
+    // A token answer is a few kilobytes: at most 64 KB of it is read.
+    let body: serde_json::Value = crate::util::read_capped(answer, 64 * 1024)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
     let token = body.get("access_token").and_then(|t| t.as_str()).filter(|t| !t.is_empty());
     let Some(token) = token.filter(|_| status.is_success()) else {
         let description = body.get("error_description").and_then(|d| d.as_str()).unwrap_or_default();

@@ -300,8 +300,15 @@ impl OrthancClient {
         Ok(self.check(resp).await?.json::<Value>().await?)
     }
 
+    /// `GET path` parsed straight into `T`: only what `T` holds is built (unlike a [`Value`], which
+    /// keeps every field of the answer).
+    pub async fn get_typed<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, AppError> {
+        let resp = self.request(Method::GET, path).timeout(JSON_TIMEOUT).send().await?;
+        Ok(self.check(resp).await?.json::<T>().await?)
+    }
+
     /// `POST path` with a JSON body, answer parsed as JSON (e.g. `/tools/count-resources`).
-    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value, AppError> {
+    pub async fn post_json<T: Serialize + ?Sized>(&self, path: &str, body: &T) -> Result<Value, AppError> {
         let resp = self.request(Method::POST, path).json(body).timeout(JSON_TIMEOUT).send().await?;
         Ok(self.check(resp).await?.json::<Value>().await?)
     }
@@ -391,17 +398,22 @@ impl OrthancClient {
         }
     }
 
-    /// `GET /studies` (the ID of every study), read as it arrives: a 64-bit hash of each ID is kept,
-    /// never the list itself, which is tens of megabytes on a big archive (and would be several
-    /// times that once parsed). The same ID gives the same hash on every server, so the sets of
-    /// several servers can be joined to count distinct studies.
-    pub async fn study_id_hashes(&self) -> Result<std::collections::HashSet<u64>, AppError> {
+    /// `GET /studies` (the ID of every study), read as it arrives: a 64-bit hash of each ID is added
+    /// to `into`, never the list itself, which is tens of megabytes on a big archive (and would be
+    /// several times that once parsed). The same ID gives the same hash on every server, so several
+    /// servers can fill one set (shared, so their studies are never held twice) to count distinct
+    /// studies.
+    pub async fn study_id_hashes(
+        &self,
+        into: &std::sync::Mutex<std::collections::HashSet<u64>>,
+    ) -> Result<(), AppError> {
         use futures_util::StreamExt;
         use std::hash::Hasher;
         let unexpected = || AppError::Upstream("unexpected answer from /studies".into());
         let resp = self.request(Method::GET, "/studies").timeout(JSON_TIMEOUT).send().await?;
         let mut chunks = self.check(resp).await?.bytes_stream();
-        let mut ids = std::collections::HashSet::new();
+        // The hashes of one piece of the answer, added to the shared set under one lock.
+        let mut ids: Vec<u64> = Vec::new();
         // A JSON list of strings, read byte by byte: `["id", "id", ...]`.
         let mut current: Vec<u8> = Vec::with_capacity(64);
         let (mut opened, mut closed, mut inside, mut escaped) = (false, false, false, false);
@@ -417,7 +429,7 @@ impl OrthancClient {
                         inside = false;
                         let mut hasher = std::collections::hash_map::DefaultHasher::new();
                         hasher.write(&current);
-                        ids.insert(hasher.finish());
+                        ids.push(hasher.finish());
                         current.clear();
                         continue;
                     }
@@ -434,11 +446,12 @@ impl OrthancClient {
                     return Err(unexpected());
                 }
             }
+            into.lock().unwrap_or_else(|e| e.into_inner()).extend(ids.drain(..));
         }
         if !closed || inside {
             return Err(unexpected());
         }
-        Ok(ids)
+        Ok(())
     }
 
     /// `POST /tools/find` - returns the array of matching resources.

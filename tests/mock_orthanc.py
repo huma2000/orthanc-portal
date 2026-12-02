@@ -15,7 +15,7 @@ start-up (environment variable MOCK_AUTH). The three real-world setups the porta
 Every request's Authorization header is recorded in auth.log, so tests can prove that the portal
 sends credentials only when it was told to.
 """
-import base64, json, os, re, sys
+import base64, copy, json, os, re, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -177,6 +177,8 @@ def demo_find(q):
     """Enough of /tools/find for the demo: any main tag, labels, sorting (OrderBy), paging."""
     level = q["Level"]
     items = list(DEMO_STUDIES.values()) if level == "Study" else list(DEMO_SERIES.values())
+    if level == "Series" and "ParentStudy" in q:   # the series of one study (Orthanc 1.12.5+)
+        items = [r for r in items if r.get("ParentStudy") == q["ParentStudy"]]
     for key, wanted in q.get("Query", {}).items():
         if key == "SOPInstanceUID":   # the demo images of a series are <series UID>.1, .2...
             items = [r for r in items if wanted.startswith(r["MainDicomTags"]["SeriesInstanceUID"] + ".")]
@@ -194,6 +196,47 @@ def demo_find(q):
     since = q.get("Since", 0)
     found = items[since:since + q.get("Limit", 100)]
     return [with_labels(s) for s in found] if level == "Study" else [with_parent_uid(r, q) for r in found]
+
+
+RESPONSE_CONTENT = {"MainDicomTags", "RequestedTags", "Metadata", "Status", "Parent", "Children", "Labels",
+                    "Attachments", "IsStable", "IsProtected"}
+
+
+def shape_find(q, items):
+    """Like Orthanc 1.12.5+ (ResourceFinder::Expand): with "ResponseContent", each answer holds ID, Type,
+    the requested tags and only the parts listed: "Children" for the lists of child IDs, "Parent" for
+    ParentStudy..., "Labels", "MainDicomTags" (and PatientMainDicomTags at study level). Keys that only
+    "Expand": true gives (LastUpdate, Status...) are left out. An unknown value is an error."""
+    rc = q.get("ResponseContent")
+    if rc is None or not isinstance(items, list):
+        return items
+    unknown = [v for v in rc if v not in RESPONSE_CONTENT]
+    if unknown:
+        raise ValueError(f'Unrecognized value for "ResponseContent": {unknown[0]}')
+    wanted = set(q.get("RequestedTags", []))
+    shaped = []
+    for item in items:
+        if not isinstance(item, dict):
+            shaped.append(item)
+            continue
+        it = copy.deepcopy(item)
+        requested = dict(it.get("RequestedTags", {}))
+        if "NumberOfSeriesRelatedInstances" in wanted and "Instances" in it:
+            requested["NumberOfSeriesRelatedInstances"] = str(len(it["Instances"]))
+        if "NumberOfStudyRelatedSeries" in wanted and "Series" in it:
+            requested["NumberOfStudyRelatedSeries"] = str(len(it["Series"]))
+        drop = ["LastUpdate", "Status", "IsStable", "IsProtected", "ExpectedNumberOfInstances"]
+        if "Children" not in rc: drop += ["Studies", "Series", "Instances"]
+        if "Parent" not in rc: drop += ["ParentPatient", "ParentStudy", "ParentSeries"]
+        if "Labels" not in rc: drop += ["Labels"]
+        if "MainDicomTags" not in rc: drop += ["MainDicomTags", "PatientMainDicomTags"]
+        for key in drop:
+            it.pop(key, None)
+        it.pop("RequestedTags", None)
+        if wanted:
+            it["RequestedTags"] = requested
+        shaped.append(it)
+    return shaped
 
 
 def with_parent_uid(series, q):
@@ -524,7 +567,11 @@ class H(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
         return True
 
-    def _json(self, obj, code=200): return self._send(json.dumps(obj).encode(), "application/json", code)
+    def _json(self, obj, code=200):
+        q, self.find_query = getattr(self, "find_query", None), None
+        if q is not None:
+            obj = shape_find(q, obj)   # /tools/find: shaped like Orthanc when "ResponseContent" is given
+        return self._send(json.dumps(obj).encode(), "application/json", code)
     def _gate(self):
         """Decides whether this request may pass, like Orthanc's authentication / allowed-clients setup.
         Answers 401 or 403 itself and returns False when it may not."""
@@ -642,6 +689,7 @@ class H(BaseHTTPRequestHandler):
         if extra_post(self, self.path, body) is not None: return
         if self.path == "/tools/find":
             q = json.loads(body); log("find", q)
+            self.find_query = q
             if DEMO: return self._json(demo_find(q))
             query = q.get("Query", {})
             if q["Level"] != "Study" and ("SeriesInstanceUID" in query or "SOPInstanceUID" in query):
@@ -653,6 +701,9 @@ class H(BaseHTTPRequestHandler):
                 if q["Level"] == "Instance" and "SOPInstanceUID" not in query:   # all the images of a series
                     return self._json([{"ID": f"i-{u}", "Type": "Instance", "MainDicomTags": {"SOPInstanceUID": u}} for u in ("6.7", "6.8", "3")])
                 return self._json([SERIES])
+            if q["Level"] == "Series" and "ParentStudy" in q:   # the series of one study (Orthanc 1.12.5+)
+                st = all_studies().get(q["ParentStudy"])
+                return self._json([all_series()[s] for s in st["Series"] if s in all_series()] if st else [])
             if q["Level"] != "Study": return self._json([with_parent_uid(SERIES, q)])
             if "Labels" in q and q.get("Expand") is False:   # ids of the studies with ALL these labels (share by label)
                 found = [st["ID"] for st in all_studies().values() if set(q["Labels"]) <= LABELS.get(st["ID"], set())]

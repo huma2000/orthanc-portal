@@ -1,6 +1,7 @@
 {
  "_about": "Spanish (Spain). 'texts': the interface (app.js, share.js), English text -> translation. 'messages': the server's messages; their {names} match any value. Keys keep the English text exactly (without surrounding spaces).",
  "texts": {
+  "These files could not be read: {error}": "No se pudieron leer estos archivos: {error}",
   "(each study downloaded uses one)": "(cada estudio descargado gasta una)",
   "(empty = any)": "(vacío = cualquiera)",
   "(every piece of information stored in the file, with a filter box)": "(toda la información guardada en el archivo, con una casilla para filtrar)",
@@ -1524,6 +1525,8 @@
   "A link can allow 0 to {0} downloads": "Un enlace puede permitir de 0 a {0} descargas",
   "A link can allow 0 to {0} more downloads": "Un enlace puede permitir de 0 a {0} descargas más",
   "A link can be valid for 1 minute to {0}": "Un enlace puede ser válido de 1 minuto a {0}",
+  "The image server is not available right now. Please try again later.": "El servidor de imágenes no está disponible en este momento. Vuelva a intentarlo más tarde.",
+  "Somebody else saved the settings after you opened this page. Reload the page and make your changes again (nothing was saved).": "Otra persona guardó la configuración después de que usted abriera esta página. Vuelva a cargar la página y haga sus cambios de nuevo (no se guardó nada).",
   "A revoked link cannot be changed: create a new one": "Un enlace revocado no se puede cambiar: cree uno nuevo",
   "A search value is too long or has a forbidden character": "Un valor de búsqueda es demasiado largo o tiene un carácter no permitido",
   "A series is either PDF files or pictures, not both": "Una serie es o bien de archivos PDF o bien de imágenes, no de ambos",

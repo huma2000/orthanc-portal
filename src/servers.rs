@@ -37,9 +37,13 @@ const MISSING_TTL_SECS: i64 = 30;
 const MAX_ROUTES: usize = 20_000;
 /// `(user id, StudyInstanceUID)` -> `(server key, expiry)`.
 type Routes = HashMap<(i64, String), (String, i64)>;
+/// Servers' keys (joined) -> (number of distinct studies, or None = could not count; when).
+type DistinctCounts = HashMap<String, (Option<u64>, i64)>;
 
 /// How long the number of distinct studies of a set of servers is reused.
 const DISTINCT_TTL_SECS: i64 = 5 * 60;
+/// How long "a server could not list its studies" is remembered.
+const FAILED_COUNT_TTL_SECS: i64 = 60;
 /// How long a server may take to list its studies for that count.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -167,7 +171,7 @@ pub struct OrthancPool {
     /// reads a study from (see [`for_study`](Self::for_study)).
     routes: Arc<Mutex<Routes>>,
     /// Servers' keys (joined) -> (number of distinct studies, when counted).
-    distinct: Arc<Mutex<HashMap<String, (u64, i64)>>>,
+    distinct: Arc<Mutex<DistinctCounts>>,
     /// Held while studies are being counted: people asking at the same moment wait for that
     /// count instead of each listing every study of every server.
     counting: Arc<tokio::sync::Mutex<()>>,
@@ -387,45 +391,45 @@ impl OrthancPool {
     /// `None` when a server could not list its studies.
     pub async fn distinct_studies(&self, servers: &[(ServerInfo, OrthancClient)]) -> Option<u64> {
         let key = servers.iter().map(|(s, _)| s.key.as_str()).collect::<Vec<_>>().join(",");
+        // A remembered answer: a count (a few minutes), or "could not count" (one minute: otherwise
+        // every request would wait in turn for the same servers to fail again, up to LIST_TIMEOUT).
         let fresh = |key: &str| {
             let now = crate::util::now_unix();
             self.distinct
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(key)
-                .filter(|(_, at)| now - at < DISTINCT_TTL_SECS)
+                .filter(|(count, at)| {
+                    now - at < if count.is_some() { DISTINCT_TTL_SECS } else { FAILED_COUNT_TTL_SECS }
+                })
                 .map(|(count, _)| *count)
         };
         if let Some(count) = fresh(&key) {
-            return Some(count);
+            return count;
         }
         let _one_at_a_time = self.counting.lock().await;
         // Counted by somebody else while this request waited.
         if let Some(count) = fresh(&key) {
-            return Some(count);
+            return count;
         }
         let now = crate::util::now_unix();
         // A 64-bit hash per ID is enough to tell studies apart (and much smaller than the IDs);
-        // each list is hashed as it arrives, never held whole (see `study_id_hashes`).
-        let sets = futures_util::future::join_all(servers.iter().map(|(_, client)| async move {
-            match tokio::time::timeout(LIST_TIMEOUT, client.study_id_hashes()).await {
-                Ok(Ok(ids)) => Some(ids),
-                _ => None,
-            }
-        }))
-        .await;
-        let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for set in sets {
-            let set = set?;
-            if ids.is_empty() {
-                ids = set;
-            } else {
-                ids.extend(set);
-            }
-        }
-        let count = ids.len() as u64;
+        // each list is hashed as it arrives, never held whole, into ONE set for all the servers
+        // (see `study_id_hashes`).
+        let ids = std::sync::Mutex::new(std::collections::HashSet::<u64>::new());
+        let answers =
+            futures_util::future::join_all(
+                servers.iter().map(|(_, client)| {
+                    let ids = &ids;
+                    async move {
+                        matches!(tokio::time::timeout(LIST_TIMEOUT, client.study_id_hashes(ids)).await, Ok(Ok(())))
+                    }
+                }),
+            )
+            .await;
+        let count = answers.iter().all(|ok| *ok).then(|| ids.lock().unwrap_or_else(|e| e.into_inner()).len() as u64);
         self.distinct.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (count, now));
-        Some(count)
+        count
     }
 
     /// Every server that is switched on, in order, with its client: for background tasks that

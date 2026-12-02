@@ -35,7 +35,8 @@ fn allowed(state: &AppState, user: &User, chosen: &Chosen) -> AppResult<OrthancC
 }
 
 /// DICOM nodes that answer C-FIND, and the DICOMweb servers of Orthanc.
-async fn sources(state: &AppState, orthanc: &OrthancClient) -> AppResult<Vec<ModalityNode>> {
+/// `server` is the key of that Orthanc server (descriptions are kept per server).
+async fn sources(state: &AppState, orthanc: &OrthancClient, server: &str) -> AppResult<Vec<ModalityNode>> {
     let mut nodes: Vec<ModalityNode> = orthanc
         .modalities_raw()
         .await?
@@ -46,10 +47,7 @@ async fn sources(state: &AppState, orthanc: &OrthancClient) -> AppResult<Vec<Mod
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     let servers = orthanc.named_targets("/dicom-web/servers").await;
     nodes.extend(servers.iter().map(|(name, cfg)| crate::routes::send::named_target("dicomweb", name, cfg)));
-    let descriptions = state.db.node_descriptions()?;
-    for node in &mut nodes {
-        node.description = descriptions.get(&node.id).cloned().unwrap_or_default();
-    }
+    crate::routes::send::describe_nodes(state, &mut nodes, server)?;
     Ok(nodes)
 }
 
@@ -60,11 +58,11 @@ pub async fn list_sources(
 ) -> AppResult<Json<Vec<ModalityNode>>> {
     let orthanc = allowed(&state, &user, &chosen)?;
     let orthanc = &orthanc;
-    Ok(Json(sources(&state, orthanc).await?))
+    Ok(Json(sources(&state, orthanc, chosen.key()).await?))
 }
 
-async fn find_source(state: &AppState, orthanc: &OrthancClient, id: &str) -> AppResult<ModalityNode> {
-    sources(state, orthanc)
+async fn find_source(state: &AppState, orthanc: &OrthancClient, server: &str, id: &str) -> AppResult<ModalityNode> {
+    sources(state, orthanc, server)
         .await?
         .into_iter()
         .find(|n| n.id == id)
@@ -173,27 +171,87 @@ async fn dicom_query(orthanc: &OrthancClient, node: &ModalityNode, c: &Criteria)
     if query_id.is_empty() || !query_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(AppError::Upstream("Orthanc did not return the query".into()));
     }
-    let answers = orthanc.get_json(&format!("/queries/{query_id}/answers?expand&simplify")).await?;
-    let text = |a: &Value, k: &str| a[k].as_str().unwrap_or("").to_string();
-    Ok(answers
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .map(|a| {
-                    answer([
-                        &text(a, "StudyInstanceUID"),
-                        &text(a, "PatientName"),
-                        &text(a, "PatientID"),
-                        &text(a, "StudyDate"),
-                        &text(a, "StudyDescription"),
-                        &text(a, "AccessionNumber"),
-                        &text(a, "ModalitiesInStudy"),
-                        &text(a, "NumberOfStudyRelatedInstances"),
-                    ])
-                })
-                .collect()
+    let answers = orthanc.get_typed::<FirstAnswers>(&format!("/queries/{query_id}/answers?expand&simplify")).await;
+    // The answers are read: Orthanc need not keep them (best effort, on failure too).
+    let _ = orthanc.delete(&format!("/queries/{query_id}")).await;
+    Ok(answers?
+        .0
+        .into_iter()
+        .map(|a| {
+            answer([
+                &a.study_uid,
+                &a.patient_name,
+                &a.patient_id,
+                &a.study_date,
+                &a.description,
+                &a.accession,
+                &a.modalities,
+                &a.instances,
+            ])
         })
-        .unwrap_or_default())
+        .collect())
+}
+
+/// Most answers of a query shown (and kept in memory).
+const MAX_ANSWERS: usize = 200;
+
+/// One C-FIND answer (`?simplify`): only the fields shown. Unknown fields are skipped by serde.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CFindAnswer {
+    #[serde(rename = "StudyInstanceUID", deserialize_with = "lenient")]
+    study_uid: String,
+    #[serde(rename = "PatientName", deserialize_with = "lenient")]
+    patient_name: String,
+    #[serde(rename = "PatientID", deserialize_with = "lenient")]
+    patient_id: String,
+    #[serde(rename = "StudyDate", deserialize_with = "lenient")]
+    study_date: String,
+    #[serde(rename = "StudyDescription", deserialize_with = "lenient")]
+    description: String,
+    #[serde(rename = "AccessionNumber", deserialize_with = "lenient")]
+    accession: String,
+    #[serde(rename = "ModalitiesInStudy", deserialize_with = "lenient")]
+    modalities: String,
+    #[serde(rename = "NumberOfStudyRelatedInstances", deserialize_with = "lenient")]
+    instances: String,
+}
+
+/// A text field of an answer; anything else (a null from some archives, a number) reads as "".
+fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => s,
+        _ => String::new(),
+    })
+}
+
+/// The first [`MAX_ANSWERS`] answers with a valid StudyInstanceUID. A remote archive can answer a
+/// broad search with tens of thousands: the others are skipped as they are read, never built.
+struct FirstAnswers(Vec<CFindAnswer>);
+
+impl<'de> Deserialize<'de> for FirstAnswers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = FirstAnswers;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of C-FIND answers")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<FirstAnswers, A::Error> {
+                let mut kept = Vec::new();
+                while kept.len() < MAX_ANSWERS {
+                    match seq.next_element::<CFindAnswer>()? {
+                        Some(a) if is_valid_dicom_uid(&a.study_uid) => kept.push(a),
+                        Some(_) => {}
+                        None => return Ok(FirstAnswers(kept)),
+                    }
+                }
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FirstAnswers(kept))
+            }
+        }
+        deserializer.deserialize_seq(Visit)
+    }
 }
 
 /// The first value of a DICOM JSON attribute (`"00100010": { "Value": [ { "Alphabetic": ... } ] }`).
@@ -260,7 +318,7 @@ pub async fn query(
     let orthanc = allowed(&state, &user, &chosen)?;
     let orthanc = &orthanc;
     let c = criteria(&req)?;
-    let node = find_source(&state, orthanc, &req.source).await?;
+    let node = find_source(&state, orthanc, chosen.key(), &req.source).await?;
     let mut answers = if node.kind == "dicomweb" {
         dicomweb_query(orthanc, &node, &c).await?
     } else {
@@ -309,7 +367,7 @@ pub async fn retrieve(
     if !is_valid_dicom_uid(&req.study_uid) {
         return Err(AppError::BadRequest("Invalid StudyInstanceUID".into()));
     }
-    let node = find_source(&state, orthanc, &req.source).await?;
+    let node = find_source(&state, orthanc, chosen.key(), &req.source).await?;
     let (path, body) = if node.kind == "dicomweb" {
         (
             format!("/dicom-web/servers/{}/retrieve", path_name(&node)),

@@ -375,8 +375,15 @@ pub struct Db {
 }
 
 /// Columns read for a user, always in this order (see [`row_to_user`]).
-const USER_COLUMNS: &str = "id, username, password_hash, permissions, active, created_at, last_login, role, \
-                            email, totp_enabled, totp_secret, totp_pending, recovery_codes, servers";
+/// The recovery codes are only counted, by SQLite (a list that cannot be read counts 0): the user
+/// is read on every request, every image of a viewer included. The SQL is built at compile time.
+macro_rules! user_columns {
+    () => {
+        "id, username, password_hash, permissions, active, created_at, last_login, role, email, totp_enabled, \
+         totp_secret, totp_pending, \
+         CASE WHEN json_valid(recovery_codes) THEN json_array_length(recovery_codes) ELSE 0 END, servers"
+    };
+}
 
 /// Converts one SQL row into a [`User`].
 fn row_to_user(row: &Row) -> rusqlite::Result<User> {
@@ -393,7 +400,7 @@ fn row_to_user(row: &Row) -> rusqlite::Result<User> {
         two_factor: row.get::<_, i64>(9)? != 0,
         totp_secret: row.get(10)?,
         totp_pending: row.get(11)?,
-        recovery_codes_left: json_list::<String>(row.get(12)?).len(),
+        recovery_codes_left: row.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as usize,
         servers: server_list(row.get(13)?),
     })
 }
@@ -443,6 +450,8 @@ impl Db {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;      -- better behaviour with concurrent readers
              PRAGMA synchronous = NORMAL;
+             -- After a big write (a clean-up of the audit log) the journal file shrinks back.
+             PRAGMA journal_size_limit = 67108864;
 
              CREATE TABLE IF NOT EXISTS users (
                  id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -725,22 +734,22 @@ impl Db {
 
     pub fn get_user(&self, id: i64) -> Result<Option<User>, AppError> {
         let conn = self.lock();
-        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1");
-        let value = conn.prepare_cached(&sql)?.query_row(params![id], row_to_user).optional()?;
+        const SQL: &str = concat!("SELECT ", user_columns!(), " FROM users WHERE id = ?1");
+        let value = conn.prepare_cached(SQL)?.query_row(params![id], row_to_user).optional()?;
         Ok(value)
     }
 
     pub fn get_user_by_name(&self, username: &str) -> Result<Option<User>, AppError> {
         let conn = self.lock();
-        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username = ?1");
-        let value = conn.prepare_cached(&sql)?.query_row(params![username], row_to_user).optional()?;
+        const SQL: &str = concat!("SELECT ", user_columns!(), " FROM users WHERE username = ?1");
+        let value = conn.prepare_cached(SQL)?.query_row(params![username], row_to_user).optional()?;
         Ok(value)
     }
 
     pub fn list_users(&self) -> Result<Vec<User>, AppError> {
         let conn = self.lock();
-        let sql = format!("SELECT {USER_COLUMNS} FROM users ORDER BY username");
-        let mut stmt = conn.prepare_cached(&sql)?;
+        const SQL: &str = concat!("SELECT ", user_columns!(), " FROM users ORDER BY username");
+        let mut stmt = conn.prepare_cached(SQL)?;
         let rows = stmt.query_map([], row_to_user)?;
         let users = rows.collect::<Result<Vec<_>, _>>()?;
         Ok(users)
@@ -798,10 +807,28 @@ impl Db {
         Ok(())
     }
 
+    /// Deletes an account. What it created (share and upload links, transfers) is recorded by user
+    /// name, so it is handed to `<name> (deleted #<id>)`: a later account given the same name must
+    /// not become their owner (and see kept passwords, the studies received...). No user name can
+    /// contain a space or `#`, so the tag never matches one. Links keep working for their guests;
+    /// administrators still see and manage them.
     pub fn delete_user(&self, id: i64) -> Result<(), AppError> {
         let conn = self.lock();
-        conn.prepare_cached("DELETE FROM users WHERE id = ?1")?.execute(params![id])?;
-        conn.prepare_cached("DELETE FROM recent_views WHERE user_id = ?1")?.execute(params![id])?;
+        let tx = conn.unchecked_transaction()?;
+        let name: Option<String> =
+            tx.query_row("SELECT username FROM users WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        if let Some(name) = name {
+            let tag = format!("{name} (deleted #{id})");
+            tx.execute("UPDATE shares SET created_by = ?2 WHERE created_by = ?1 COLLATE NOCASE", params![name, tag])?;
+            tx.execute(
+                "UPDATE upload_links SET created_by = ?2 WHERE created_by = ?1 COLLATE NOCASE",
+                params![name, tag],
+            )?;
+            tx.execute("UPDATE transfers SET username = ?2 WHERE username = ?1 COLLATE NOCASE", params![name, tag])?;
+        }
+        tx.execute("DELETE FROM users WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM recent_views WHERE user_id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -822,15 +849,18 @@ impl Db {
     }
 
     /// Switches two-step sign-in on with `secret`, whose code at time step `step` was just typed
-    /// (so that code cannot be used again), and these hashed recovery codes.
-    pub fn enable_totp(&self, id: i64, secret: &str, step: i64, recovery_hashes: &[String]) -> Result<(), AppError> {
+    /// (so that code cannot be used again), and these hashed recovery codes. Only while `secret`
+    /// is still the one being set up: of two confirmations at the same moment, one wins (the
+    /// other gets `false`), so the recovery codes shown are always the ones stored.
+    pub fn enable_totp(&self, id: i64, secret: &str, step: i64, recovery_hashes: &[String]) -> Result<bool, AppError> {
         let conn = self.lock();
-        conn.prepare_cached(
-            "UPDATE users SET totp_enabled = 1, totp_secret = ?2, totp_pending = NULL, totp_last_step = ?3,
-                              recovery_codes = ?4 WHERE id = ?1",
-        )?
-        .execute(params![id, secret, step, list_json(recovery_hashes)])?;
-        Ok(())
+        let changed = conn
+            .prepare_cached(
+                "UPDATE users SET totp_enabled = 1, totp_secret = ?2, totp_pending = NULL, totp_last_step = ?3,
+                                  recovery_codes = ?4 WHERE id = ?1 AND totp_pending = ?2",
+            )?
+            .execute(params![id, secret, step, list_json(recovery_hashes)])?;
+        Ok(changed == 1)
     }
 
     /// Switches two-step sign-in off and forgets its secret and recovery codes.
@@ -1048,6 +1078,18 @@ impl Db {
         Ok(())
     }
 
+    /// Marks a transfer whose outcome can never be known (a copy cut off by a restart), unless an
+    /// outcome was saved meanwhile. `false` when one was (it is kept).
+    pub fn set_transfer_unknown(&self, id: i64) -> Result<bool, AppError> {
+        let conn = self.lock();
+        let changed = conn
+            .prepare_cached(
+                "UPDATE transfers SET final_state = 'Unknown', final_info = '{}' WHERE id = ?1 AND final_state IS NULL",
+            )?
+            .execute(params![id])?;
+        Ok(changed == 1)
+    }
+
     /// Remembers how a transfer ended, so Orthanc is not asked about it again.
     pub fn set_transfer_final(&self, id: i64, state: &str, error: Option<&str>, info: &str) -> Result<(), AppError> {
         let conn = self.lock();
@@ -1083,22 +1125,51 @@ impl Db {
 
     /// Housekeeping: deletes audit entries and transfers older than `cutoff` (unix
     /// seconds). Returns how many rows were removed.
+    ///
+    /// Blocking (it can delete millions of rows: the first clean-up of an audit log kept for
+    /// years): call it from `spawn_blocking`. The big tables are emptied in batches, each its own
+    /// short transaction, so the lock every request needs is never held for long, and the journal
+    /// does not grow by the whole backlog at once. Only one clean-up runs at a time.
     pub fn purge_older_than(&self, cutoff: i64) -> Result<usize, AppError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PURGING: AtomicBool = AtomicBool::new(false);
+        if PURGING.swap(true, Ordering::AcqRel) {
+            return Ok(0); // another clean-up is already doing it
+        }
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                PURGING.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done;
+        const BATCH: usize = 5000;
+        let mut removed = 0;
+        for sql in [
+            "DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE ts < ?1 LIMIT 5000)",
+            "DELETE FROM transfers WHERE id IN (SELECT id FROM transfers WHERE ts < ?1 LIMIT 5000)",
+        ] {
+            loop {
+                let deleted = self.lock().prepare_cached(sql)?.execute(params![cutoff])?;
+                removed += deleted;
+                if deleted < BATCH {
+                    break;
+                }
+            }
+        }
         let conn = self.lock();
-        // One transaction: one write to the journal instead of four.
-        let tx = conn.unchecked_transaction()?;
-        let audit = tx.prepare_cached("DELETE FROM audit_log WHERE ts < ?1")?.execute(params![cutoff])?;
-        let transfers = tx.prepare_cached("DELETE FROM transfers WHERE ts < ?1")?.execute(params![cutoff])?;
         // Links that expired before the cut-off are no use any more either (once the anonymized
-        // copies they own are deleted: the row is what remembers them).
-        let shares = tx
+        // copies they own are deleted: the row is what remembers them). Few rows: one statement each.
+        // Never before EXPIRED_PASSWORD_GRACE: until then an expired link can still be extended
+        // (with a retention shorter than that, it would otherwise disappear while it still can).
+        let links = cutoff.min(now_unix() - EXPIRED_PASSWORD_GRACE);
+        removed += conn
             .prepare_cached(
                 "DELETE FROM shares WHERE expires_at < ?1 AND (owned_copies IS NULL OR copies_deleted = 1)",
             )?
-            .execute(params![cutoff])?;
-        let uploads = tx.prepare_cached("DELETE FROM upload_links WHERE expires_at < ?1")?.execute(params![cutoff])?;
-        tx.commit()?;
-        Ok(audit + transfers + shares + uploads)
+            .execute(params![links])?;
+        removed += conn.prepare_cached("DELETE FROM upload_links WHERE expires_at < ?1")?.execute(params![links])?;
+        Ok(removed)
     }
 
     // ------------------------------------------------------------ statistics
@@ -1302,7 +1373,7 @@ impl Db {
                 "UPDATE shares SET expires_at = COALESCE(?2, expires_at),
                                    max_downloads = COALESCE(downloads_used + ?3, max_downloads),
                                    note = COALESCE(?4, note)
-                 WHERE id = ?1 AND revoked_at IS NULL",
+                 WHERE id = ?1 AND revoked_at IS NULL AND copies_deleted = 0",
             )?
             .execute(params![id, expires_at, downloads_left, note])?;
         Ok(changed == 1)
@@ -1313,7 +1384,8 @@ impl Db {
         let conn = self.lock();
         let changed = conn
             .prepare_cached(
-                "UPDATE shares SET password_hash = ?2, password_copy = ?3 WHERE id = ?1 AND revoked_at IS NULL",
+                "UPDATE shares SET password_hash = ?2, password_copy = ?3
+                 WHERE id = ?1 AND revoked_at IS NULL AND copies_deleted = 0",
             )?
             .execute(params![id, hash, copy])?;
         Ok(changed == 1)
@@ -1401,17 +1473,48 @@ impl Db {
     pub fn copies_to_delete(&self, now: i64) -> Result<Vec<(i64, Vec<String>)>, AppError> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT id, owned_copies FROM shares WHERE owned_copies IS NOT NULL AND copies_deleted = 0
-               AND (revoked_at IS NOT NULL OR expires_at <= ?1)",
+            "SELECT id, owned_copies FROM shares WHERE owned_copies IS NOT NULL
+               AND (copies_deleted = 2 OR (copies_deleted = 0 AND (revoked_at IS NOT NULL OR expires_at <= ?1)))",
         )?;
         let rows = stmt.query_map(params![now - EXPIRED_PASSWORD_GRACE], |r| Ok((r.get(0)?, json_list(r.get(1)?))))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The anonymized copies of a link were deleted: it cannot be used or extended any more.
-    pub fn mark_copies_deleted(&self, id: i64) -> Result<(), AppError> {
+    /// Is this study (`key:id` on another server than the default one) an anonymized copy made for
+    /// a share link? Such copies are temporary: deleted with the link, so they are never forwarded.
+    pub fn is_share_copy(&self, study: &str) -> Result<bool, AppError> {
         let conn = self.lock();
-        conn.prepare_cached("UPDATE shares SET copies_deleted = 1, password_copy = NULL WHERE id = ?1")?
+        let found = conn
+            .prepare_cached(
+                "SELECT 1 FROM shares WHERE owned_copies IS NOT NULL AND instr(owned_copies, ?1) > 0 LIMIT 1",
+            )?
+            .exists(params![format!("\"{study}\"")])?;
+        Ok(found)
+    }
+
+    /// Claims a link's anonymized copies for deletion, if it is still due (revoked, or ended more
+    /// than [`EXPIRED_PASSWORD_GRACE`] ago): from then on it cannot be used, extended or given a
+    /// new password. One statement, so a link extended at this moment is either extended first
+    /// (and not claimed) or claimed first (and the extension refused). `false`: not claimed.
+    pub fn claim_copies(&self, id: i64, now: i64) -> Result<bool, AppError> {
+        let conn = self.lock();
+        let changed = conn
+            .prepare_cached(
+                "UPDATE shares SET copies_deleted = 1, password_copy = NULL
+                 WHERE id = ?1
+                   AND (copies_deleted = 2 OR (copies_deleted = 0 AND (revoked_at IS NOT NULL OR expires_at <= ?2)))",
+            )?
+            .execute(params![id, now - EXPIRED_PASSWORD_GRACE])?;
+        Ok(changed == 1)
+    }
+
+    /// A claim whose deletion did not finish (an Orthanc server not answering): `copies_deleted = 2`,
+    /// "deletion started, some copies left". The next clean-up tries again; meanwhile the link stays
+    /// ended (every check refuses a value other than 0: some of its studies may be gone already),
+    /// and it is not purged (that waits for 1, every copy deleted).
+    pub fn release_copies(&self, id: i64) -> Result<(), AppError> {
+        let conn = self.lock();
+        conn.prepare_cached("UPDATE shares SET copies_deleted = 2 WHERE id = ?1 AND copies_deleted = 1")?
             .execute(params![id])?;
         Ok(())
     }
@@ -1583,5 +1686,87 @@ impl Db {
             )?
             .execute(params![id, now, now - quiet_secs])?;
         Ok(changed == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> (Db, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("portal-db-test-{}", crate::util::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Db::open(&dir.join("portal.db").to_string_lossy()).unwrap(), dir)
+    }
+
+    /// A deletion of anonymized copies that stops half-way leaves the link ended (it cannot be
+    /// extended: some studies are gone) and is tried again; the row is not purged meanwhile.
+    #[test]
+    fn a_half_finished_copy_deletion_keeps_the_link_ended() {
+        let (db, dir) = temp_db();
+        let long_ago = now_unix() - EXPIRED_PASSWORD_GRACE - 3600;
+        let copies = ["a".to_string(), "b".to_string()];
+        let share = db
+            .create_share(&NewShare {
+                token: "t2",
+                password_hash: "h",
+                expires_at: long_ago,
+                created_by: "someone",
+                study_id: "a",
+                study_uid: "1.2",
+                label: "l",
+                note: "",
+                max_downloads: 1,
+                extra_studies: &[],
+                password_copy: None,
+                notify_email: None,
+                owned_copies: &copies,
+            })
+            .unwrap();
+        let now = now_unix();
+        assert!(db.claim_copies(share.id, now).unwrap());
+        db.release_copies(share.id).unwrap(); // copy "b" could not be deleted
+        assert!(db.get_share(share.id).unwrap().unwrap().copies_deleted, "still ended");
+        assert!(!db.update_share(share.id, Some(now + 86_400), None, None).unwrap(), "cannot be extended");
+        assert_eq!(db.copies_to_delete(now).unwrap().len(), 1, "tried again");
+        db.purge_older_than(now).unwrap();
+        assert!(db.get_share(share.id).unwrap().is_some(), "not purged while copies are left");
+        assert!(db.claim_copies(share.id, now).unwrap(), "claimed again");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The links of a deleted account do not go to a later account given the same name.
+    #[test]
+    fn a_new_account_with_an_old_name_inherits_nothing() {
+        let (db, dir) = temp_db();
+        let perms = PermissionSet::from_slice(&[Permission::Share]);
+        let old = db.create_user("jsmith", "hash", &perms, "").unwrap();
+        let share = db
+            .create_share(&NewShare {
+                token: "t",
+                password_hash: "h",
+                expires_at: now_unix() + 3600,
+                created_by: "jsmith",
+                study_id: "s",
+                study_uid: "1.2",
+                label: "l",
+                note: "",
+                max_downloads: 1,
+                extra_studies: &[],
+                password_copy: Some("SECRET"),
+                notify_email: None,
+                owned_copies: &[],
+            })
+            .unwrap();
+        db.delete_user(old.id).unwrap();
+        db.create_user("JSmith", "hash", &perms, "").unwrap();
+        assert!(db.list_shares(Some("JSmith"), 100).unwrap().is_empty());
+        let kept = db.get_share(share.id).unwrap().unwrap();
+        assert_eq!(kept.created_by, format!("jsmith (deleted #{})", old.id), "kept, for administrators");
+        // The user list counts recovery codes in SQL.
+        assert_eq!(db.get_user_by_name("JSmith").unwrap().unwrap().recovery_codes_left, 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

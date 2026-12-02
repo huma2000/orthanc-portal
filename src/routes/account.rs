@@ -32,13 +32,15 @@ use serde_json::{json, Value};
 /// Checks the password typed again; failures count like failed sign-ins.
 async fn confirm_password(state: &AppState, user: &User, password: String) -> AppResult<()> {
     let settings = state.settings.get();
-    state.throttle.check(&user.username)?;
+    // Reserved before the check, like a sign-in (see `LoginThrottle::begin`).
+    let attempt = state.throttle.begin(&[(&user.username, settings.login_max_failures)], settings.lockout_secs())?;
     if password.chars().count() > auth::MAX_PASSWORD_LEN
         || !auth::verify_password(Some(user.password_hash.clone()), password).await
     {
-        state.throttle.record_failure(&user.username, settings.login_max_failures, settings.lockout_secs());
+        attempt.failed();
         return Err(AppError::BadRequest("Your current password is not correct".into()));
     }
+    attempt.succeeded(&[]);
     Ok(())
 }
 
@@ -99,6 +101,8 @@ pub async fn change_password(
     let current = auth::read_cookie(&headers, auth::SESSION_COOKIE).unwrap_or_default();
     state.sessions.revoke_user_except(user.id, &current);
     state.weasis_tokens.revoke_user(user.id);
+    // A sign-in waiting for its second step was given for the old password.
+    state.login_tickets.revoke_user(user.id);
     state.db.audit(&user.username, "password_changed", "own account");
     Ok(Json(json!({ "ok": true })))
 }
@@ -138,26 +142,28 @@ pub async fn enable_two_factor(
     two_factor_available(&state)?;
     let settings = state.settings.get();
     let key = format!("2fa:{}", user.id);
-    state.throttle.check(&key)?;
-    let pending = user
-        .totp_pending
-        .clone()
-        .ok_or_else(|| AppError::Conflict("Start the set-up again: no QR code is waiting to be confirmed".into()))?;
+    let no_setup = || AppError::Conflict("Start the set-up again: no QR code is waiting to be confirmed".into());
+    let pending = user.totp_pending.clone().ok_or_else(no_setup)?;
+    let attempt = state.throttle.begin(&[(&key, settings.login_max_failures)], settings.lockout_secs())?;
     let Some(step) = totp::verify(&pending, &req.code, now_unix()) else {
-        state.throttle.record_failure(&key, settings.login_max_failures, settings.lockout_secs());
+        attempt.failed();
         return Err(AppError::BadRequest(
             "The code is not correct. Check that the phone's clock is right and type the code the app shows now."
                 .into(),
         ));
     };
-    state.throttle.record_success(&key);
+    attempt.succeeded(&[&key]);
     let codes = totp::new_recovery_codes();
     let hashes: Vec<String> = codes.iter().map(|c| totp::recovery_hash(c)).collect();
-    state.db.enable_totp(user.id, &pending, step, &hashes)?;
+    // Only if this set-up is still the one waiting (two confirmations at once: one wins).
+    if !state.db.enable_totp(user.id, &pending, step, &hashes)? {
+        return Err(no_setup());
+    }
     // Sessions opened before (perhaps by someone who had the password) end now; this one stays.
     let current = auth::read_cookie(&headers, auth::SESSION_COOKIE).unwrap_or_default();
     state.sessions.revoke_user_except(user.id, &current);
     state.weasis_tokens.revoke_user(user.id);
+    state.login_tickets.revoke_user(user.id);
     state.db.audit(&user.username, "two_factor_enabled", "own account");
     Ok(Json(json!({ "recovery_codes": codes })))
 }
@@ -173,6 +179,7 @@ pub async fn disable_two_factor(
     }
     confirm_password(&state, &user, req.password).await?;
     state.db.disable_totp(user.id)?;
+    state.login_tickets.revoke_user(user.id);
     state.db.audit(&user.username, "two_factor_disabled", "own account");
     Ok(Json(json!({ "ok": true })))
 }

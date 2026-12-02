@@ -311,6 +311,12 @@ async fn merged_study_search(
     }
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let proto = if is_https(headers) { "https" } else { "http" };
+    // A few merges at a time: each holds the study lists of several servers.
+    let _merging = tokio::time::timeout(crate::routes::studies::SERVER_TIMEOUT, MERGING.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| AppError::TooManyRequests("Many study lists are being read at the moment: try again".into()))?;
     let answers = futures_util::future::join_all(servers.iter().map(|(info, client)| {
         let (upstream, accept) = (&upstream, &accept);
         async move {
@@ -322,20 +328,13 @@ async fn merged_study_search(
                 if !answer.status().is_success() {
                     return Err(AppError::Upstream(format!("HTTP {}", answer.status().as_u16())));
                 }
-                // A study list is small: an answer announcing more than this is refused, and so
-                // is one that turns out bigger.
-                const MAX_ANSWER: u64 = 16 * 1024 * 1024;
-                if answer.content_length().is_some_and(|n| n > MAX_ANSWER) {
-                    return Err(AppError::Upstream("the answer is too big".into()));
-                }
-                let bytes = answer.bytes().await.map_err(|e| AppError::Upstream(e.to_string()))?;
-                if bytes.len() as u64 > MAX_ANSWER {
-                    return Err(AppError::Upstream("the answer is too big".into()));
-                }
-                if bytes.is_empty() {
-                    return Ok(Vec::new());
-                }
-                serde_json::from_slice::<Vec<Value>>(&bytes).map_err(|e| AppError::Upstream(e.to_string()))
+                // A study list is small: an answer bigger than this is refused (read as it arrives,
+                // so a bigger one is never held whole).
+                const MAX_ANSWER: usize = 16 * 1024 * 1024;
+                crate::util::read_capped(answer, MAX_ANSWER)
+                    .await
+                    .map_err(|e| AppError::Upstream(e.to_string()))?
+                    .ok_or_else(|| AppError::Upstream("the answer is too big".into()))
             };
             let result = tokio::time::timeout(crate::routes::studies::SERVER_TIMEOUT, ask)
                 .await
@@ -344,22 +343,44 @@ async fn merged_study_search(
         }
     }))
     .await;
-    let mut studies: Vec<Value> = Vec::new();
+    // The rows are kept as the text the servers sent (each server's answer is let go once merged):
+    // only the StudyInstanceUID of each row is decoded, and the answer is those texts joined.
+    // Decoding everything into JSON values and writing it out again would take several times the
+    // size of the answers.
+    let mut body: Vec<u8> =
+        Vec::with_capacity(answers.iter().map(|(_, r)| r.as_ref().map_or(0, Vec::len)).sum::<usize>() + 2);
+    body.push(b'[');
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut first_error = None;
     let mut answered = false;
     for (server, result) in answers {
-        match result {
-            Ok(list) => {
-                answered = true;
-                for study in list {
-                    let uid = study["0020000D"]["Value"][0].as_str().unwrap_or_default();
-                    if !uid.is_empty() && !seen.insert(uid.to_string()) {
+        // Only the row boundaries are found; each row is copied once, straight into the answer.
+        let merged = result.and_then(|bytes| {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let rows: Vec<&serde_json::value::RawValue> =
+                serde_json::from_slice(&bytes).map_err(|e| AppError::Upstream(e.to_string()))?;
+            for raw in rows {
+                let row = raw.get();
+                let uid = serde_json::from_str::<UidRow>(row)
+                    .ok()
+                    .and_then(|r| r.uid)
+                    .and_then(|t| t.value.into_iter().next());
+                if let Some(uid) = uid.filter(|u| !u.is_empty()) {
+                    if !seen.insert(uid) {
                         continue;
                     }
-                    studies.push(study);
                 }
+                if body.len() > 1 {
+                    body.push(b',');
+                }
+                body.extend_from_slice(row.as_bytes());
             }
+            Ok(())
+        });
+        match merged {
+            Ok(()) => answered = true,
             Err(e) => {
                 tracing::warn!("viewer study search: Orthanc server '{server}' did not answer: {e}");
                 first_error = first_error.or(Some(e));
@@ -369,12 +390,28 @@ async fn merged_study_search(
     if let (false, Some(e)) = (answered, first_error) {
         return Err(e);
     }
-    let body = serde_json::to_vec(&studies).map_err(|e| AppError::Internal(e.to_string()))?;
+    body.push(b']');
     Response::builder()
         .header(header::CONTENT_TYPE, "application/dicom+json")
         .header(header::CACHE_CONTROL, "private, no-store")
         .body(Body::from(body))
         .map_err(|e| AppError::Internal(format!("cannot build proxy response: {e}")))
+}
+
+/// Study lists of several servers merged at the same time, at most (see `merged_study_search`).
+static MERGING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+/// The StudyInstanceUID (0020000D) of a DICOM JSON study row; every other field is skipped.
+#[derive(Deserialize)]
+struct UidRow {
+    #[serde(rename = "0020000D")]
+    uid: Option<UidTag>,
+}
+
+#[derive(Deserialize)]
+struct UidTag {
+    #[serde(rename = "Value", default)]
+    value: Vec<String>,
 }
 
 /// The values of one parameter of a query string, decoded.

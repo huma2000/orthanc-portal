@@ -176,6 +176,8 @@ body $F $V "/api/series?sort=modality" > /dev/null
 ok "series can be sorted too" "$(tail -2 $WORK/find.log | head -1 | py "[(o['Key'], o['Direction']) for o in d['OrderBy']]")" "[('Modality', 'ASC')]"
 ok "...their parent studies are read in ONE search, by the UIDs the series search returned" "$(tail -1 $WORK/find.log | py "(d['Level'], d['Query']['StudyInstanceUID'])")" "('Study', '$UID_')"
 ok "...with the study's modalities too" "$(body $F $V /api/series | py "','.join(d['items'][0]['study']['modalities'])")" "CT,SR"
+# Orthanc counts the images (no list of every image's ID), and the series keep their study.
+ok "...each series with its image count and study, from a search without image lists" "$(body $F $V /api/series | py "(d['items'][0]['instances_count'], bool(d['items'][0]['study_id']))")/$(grep '"Level": "Series"' $WORK/find.log | tail -1 | py "sorted(d['ResponseContent'])")" "(3, True)/['MainDicomTags', 'Parent']"
 ok "an unknown column in the settings is refused (400)" "$(put $A '{"study_columns":["patient","shoe_size"]}' | tail -1)" "400"
 put $A '{"study_columns":["patient","accession"],"search_as_you_type":true,"infinite_scroll":true}' > /dev/null
 ok "every user gets the columns and the search options" "$(body $F $V /api/me | py "(d['features']['search']['columns'], d['features']['search']['live'], d['features']['search']['infinite'], d['features']['search']['can_edit_labels'])")" "(['patient', 'accession'], True, True, False)"
@@ -225,6 +227,13 @@ ok "validation: non-admins cannot change it" "$(code $F $SH PUT /api/admin/setti
 ok "the shipped defaults: 48 hours, 1 download" "$(body $F $A /api/admin/settings | py "str(d['settings']['share_default_hours'])+' '+str(d['settings']['share_default_downloads'])")" "48 1"
 ok "an administrator enters the public address (trailing slash is trimmed)" "$(put $A '{"share_public_url":"https://pacs.example.com/"}' | tail -1)" "200"
 ok "...saved without the slash" "$(body $F $A /api/admin/settings | py "d['settings']['share_public_url']")" "https://pacs.example.com"
+# Two administrators: a page opened before the other one saved cannot undo their change.
+REV=$(body $F $A /api/admin/settings | py "d['revision']")
+NAME_BEFORE=$(body $F $A /api/admin/settings | py "json.dumps(d['settings']['portal_name'])")
+ok "a save with the revision the page was given is accepted" "$(put $A "{\"revision\":\"$REV\",\"portal_name\":\"Revision test\"}" | tail -1)" "200"
+ok "...a second save from the same old page is refused (409)" "$(put $A "{\"revision\":\"$REV\",\"portal_name\":\"Stale page\"}" | tail -1)" "409"
+ok "...and changed nothing" "$(body $F $A /api/admin/settings | py "d['settings']['portal_name']")" "Revision test"
+put $A "{\"portal_name\":$NAME_BEFORE}" > /dev/null
 ok "the UI is told sharing is ready" "$(body $F $SH /api/me | py "d['features']['share']['configured']")" "True"
 
 echo "== creating invitation links (intranet)"
@@ -446,6 +455,8 @@ ok "patient id" "$(echo "$ST" | py "d['patient']['id']")" "P-001"
 ok "study date and description" "$(echo "$ST" | py "d['study']['date']+' '+d['study']['description'][:8]")" "20240517 CT CHEST"
 ok "modalities of the study" "$(echo "$ST" | py "','.join(d['study']['modalities'])")" "CT,SR"
 ok "two series, in series-number order, with their image counts" "$(echo "$ST" | py "';'.join(s['modality']+':'+str(s['images']) for s in d['series'])")" "CT:3;SR:5"
+# The counts come from Orthanc (NumberOfSeriesRelatedInstances), not from a list of every image's ID.
+ok "...read with one search for the study's series, without the image lists" "$(grep '"ParentStudy"' $WORK/find.log | tail -1 | py "(d['Level'], 'Children' in d['ResponseContent'], d['RequestedTags'])")" "('Series', False, ['NumberOfSeriesRelatedInstances'])"
 ok "series details: number, description, body part" "$(echo "$ST" | py "d['series'][0]['number']+' '+d['series'][0]['description']+' '+d['series'][0]['body_part']")" "2 Chest 1mm CHEST"
 ok "the server's clock is given, so the countdown does not depend on the guest's clock" "$(echo "$ST" | py "abs(d['now']-int(__import__('time').time())) < 5")" "True"
 ok "remaining time is about 48 hours" "$(echo "$ST" | py "172700 < d['expires_at']-d['now'] <= 172800")" "True"

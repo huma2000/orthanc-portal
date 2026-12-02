@@ -246,7 +246,9 @@ pub fn merge(
     let complete: Vec<bool> = lists.iter().map(|l| l.len() < requested).collect();
     let mut queues: Vec<std::collections::VecDeque<Value>> = lists.into_iter().map(Into::into).collect();
     let mut rows: Vec<Merged> = Vec::new();
-    let mut by_identity: HashMap<String, usize> = HashMap::new();
+    // An identity can have several rows: one server may hold two studies with the same UID (under
+    // two patient IDs, so two Orthanc IDs), and each must stay visible as on a one-server search.
+    let mut by_identity: HashMap<String, Vec<usize>> = HashMap::new();
     loop {
         if queues.iter().zip(&complete).any(|(q, done)| q.is_empty() && !done) {
             break;
@@ -266,14 +268,24 @@ pub fn merge(
         let Some(i) = best else { break };
         let value = queues[i].pop_front().expect("non-empty");
         let key = identity(&value);
-        match by_identity.get(&key).copied().filter(|_| !key.is_empty()) {
+        let id = orthanc_id(&value);
+        // The row this is a copy of: one without this server yet, preferably holding the same
+        // Orthanc ID (the same patient and study), otherwise the first (a copy whose patient ID
+        // was changed). None: a new row.
+        let row = by_identity.get(&key).filter(|_| !key.is_empty()).and_then(|candidates| {
+            let free = |r: &usize| !rows[*r].servers.contains(&i);
+            candidates
+                .iter()
+                .copied()
+                .find(|r| free(r) && rows[*r].ids.contains(&id))
+                .or_else(|| candidates.iter().copied().find(free))
+        });
+        match row {
             Some(row) => {
                 let row = &mut rows[row];
-                if !row.servers.contains(&i) {
-                    let at = row.servers.partition_point(|&s| s < i);
-                    row.servers.insert(at, i);
-                    row.ids.insert(at, orthanc_id(&value));
-                }
+                let at = row.servers.partition_point(|&s| s < i);
+                row.servers.insert(at, i);
+                row.ids.insert(at, id);
                 // The copy of the first server is the one the row's actions use.
                 if i < row.server {
                     row.value = value;
@@ -281,9 +293,10 @@ pub fn merge(
                 }
             }
             None => {
-                by_identity.insert(key, rows.len());
-                let ids = vec![orthanc_id(&value)];
-                rows.push(Merged { value, server: i, servers: vec![i], ids });
+                if !key.is_empty() {
+                    by_identity.entry(key).or_default().push(rows.len());
+                }
+                rows.push(Merged { value, server: i, servers: vec![i], ids: vec![id] });
             }
         }
     }
@@ -562,6 +575,10 @@ async fn with_labels(mut body: Value, filter: &LabelFilter, orthanc: &OrthancCli
 
 // ------------------------------------------------------------------ studies
 
+/// What a study row needs of Orthanc's answer (`ResponseContent`): its tags (the patient's too) and
+/// labels. ID, Type and the requested tags always come.
+pub const STUDY_CONTENT: [&str; 2] = ["MainDicomTags", "Labels"];
+
 /// Computed tags that are not part of an expanded study itself (modalities, counts).
 const STUDY_TAGS: [&str; 3] = ["ModalitiesInStudy", "NumberOfStudyRelatedInstances", "NumberOfStudyRelatedSeries"];
 
@@ -611,15 +628,23 @@ pub async fn search_studies(
     let servers = chosen_servers(&state, &user, &p.servers)?;
     // One extra row tells whether another page exists.
     let (requested, since) = window(servers.len(), offset, limit)?;
-    let body = json!({
+    let mut body = json!({
         "Level": "Study",
         "Query": query,
-        "Expand": true,
         "RequestedTags": STUDY_TAGS,
         "OrderBy": order,
         "Limit": requested,
         "Since": since,
     });
+    // Only what a row shows (Orthanc 1.12.5's ResponseContent): not the list of every series of
+    // each study, nor what Orthanc keeps about it. A search with several servers holds up to
+    // thousands of rows per server. Sorted by reception, the rows need "LastUpdate", which only the
+    // full answer ("Expand") gives.
+    if order[0]["Type"] == "Metadata" {
+        body["Expand"] = json!(true);
+    } else {
+        body["ResponseContent"] = json!(STUDY_CONTENT);
+    }
     let answers = ask_all(&servers, |client| with_labels(body.clone(), &labels, client)).await;
     let (lists, unavailable) = split_answers(answers)?;
     let infos: Vec<ServerInfo> = lists.iter().map(|(info, _)| info.clone()).collect();
@@ -689,6 +714,34 @@ pub async fn statistics(State(state): State<AppState>, AuthUser(user): AuthUser)
     Ok(Json(answer))
 }
 
+/// The series of one study (expanded, without the ID of each of their images: Orthanc counts them),
+/// and the study itself. `/studies/{id}/series` would also send every image's ID, only to be
+/// counted. A study that does not exist is `NotFound`.
+///
+/// Orthanc's `LimitFindResults` setting cuts the answers of `/tools/find` without saying so: when
+/// the search gives fewer series than the study has, the full list is read instead.
+pub async fn series_of_study(orthanc: &OrthancClient, id: &str) -> AppResult<(Value, Vec<Value>)> {
+    let search = json!({
+        "Level": "Series",
+        "Query": {},
+        "ParentStudy": id,
+        "ResponseContent": ["MainDicomTags", "Parent"],
+        "RequestedTags": ["NumberOfSeriesRelatedInstances"],
+    });
+    let study_path = format!("/studies/{id}");
+    let (study, found) = tokio::join!(orthanc.get_json(&study_path), orthanc.find(&search));
+    let study = study?;
+    let expected = study["Series"].as_array().map_or(0, Vec::len);
+    let series = match found {
+        Ok(rows) if rows.len() >= expected => rows,
+        _ => match orthanc.get_json(&format!("/studies/{id}/series")).await? {
+            Value::Array(rows) => rows,
+            _ => Vec::new(),
+        },
+    };
+    Ok((study, series))
+}
+
 /// Series of one study, ordered by series number.
 pub async fn study_series(
     State(state): State<AppState>,
@@ -697,11 +750,9 @@ pub async fn study_series(
 ) -> AppResult<Json<Vec<SeriesSummary>>> {
     user.require(Permission::Read)?;
     let study = ResourceRef::parse(&id)?;
-    let value = state.orthancs.of(&user, &study)?.get_json(&format!("/studies/{}/series", study.id)).await?;
-    let mut series: Vec<SeriesSummary> = value
-        .as_array()
-        .map(|items| items.iter().map(|s| SeriesSummary::from_orthanc(s).on_server(&study.server)).collect())
-        .unwrap_or_default();
+    let (_, rows) = series_of_study(&state.orthancs.of(&user, &study)?, &study.id).await?;
+    let mut series: Vec<SeriesSummary> =
+        rows.iter().map(|s| SeriesSummary::from_orthanc(s).on_server(&study.server)).collect();
     // SeriesNumber is a string in DICOM: sort it as a number ("2" before "10").
     series.sort_by_key(|s| s.series_number.parse::<i64>().unwrap_or(i64::MAX));
     Ok(Json(series))
@@ -736,10 +787,12 @@ pub async fn search_series(
     let mut body = json!({
         "Level": "Series",
         "Query": query,
-        "Expand": true,
+        // Its tags and its study's ID, not the ID of each of its images (thousands for a CT, only to
+        // be counted: Orthanc counts them, NumberOfSeriesRelatedInstances).
+        "ResponseContent": ["MainDicomTags", "Parent"],
         // The parent study's UID (a main tag Orthanc keeps in its database): lets the parent
         // studies of the whole page be read in one search below.
-        "RequestedTags": ["StudyInstanceUID"],
+        "RequestedTags": ["StudyInstanceUID", "NumberOfSeriesRelatedInstances"],
         "Limit": requested,
         "Since": since,
     });
@@ -807,7 +860,7 @@ async fn parent_studies(orthanc: &OrthancClient, ids: Vec<String>, uids: &[Strin
             "Level": "Study",
             // A backslash-separated list of UIDs is DICOM's "any of".
             "Query": { "StudyInstanceUID": uids.join("\\") },
-            "Expand": true,
+            "ResponseContent": STUDY_CONTENT,
             "RequestedTags": STUDY_TAGS,
             "Limit": uids.len() + 5,
         });
@@ -928,6 +981,25 @@ mod tests {
         });
         let copies = copies_of(&rows[0], &servers);
         assert_eq!(copies.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["both", "archive:other-id"]);
+    }
+
+    /// Two studies with the same UID on ONE server (two patient IDs) stay two rows, as on a
+    /// one-server search; a copy on another server joins the row with its own Orthanc ID.
+    #[test]
+    fn two_studies_with_one_uid_on_one_server_stay_apart() {
+        let order = newest_first();
+        let mut second = study("same", "20260103");
+        second["ID"] = json!("second-id");
+        let main = vec![study("same", "20260103"), second];
+        let mut copy = study("same", "20260103");
+        copy["ID"] = json!("second-id");
+        let rows = merge(vec![main, vec![copy]], 10, &comparator(Some(&order)), &uid);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].ids.clone(), rows[0].servers.clone()), (vec!["same".to_string()], vec![0]));
+        assert_eq!(
+            (rows[1].ids.clone(), rows[1].servers.clone()),
+            (vec!["second-id".to_string(), "second-id".to_string()], vec![0, 1])
+        );
     }
 
     #[test]

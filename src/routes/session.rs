@@ -287,9 +287,11 @@ pub async fn login(
         return Err(AppError::BadRequest("Wrong username or password".into()));
     }
 
-    // 1. Refuse early if this address or this account is temporarily locked.
-    state.throttle.check(&ip_key)?;
-    state.throttle.check(&username)?;
+    // 1. Refuse early if this address or this account is locked, or already has as many checks
+    //    running as failures it may still make; otherwise this attempt is reserved now.
+    let attempt = state
+        .throttle
+        .begin(&[(&ip_key, ip_limit), (&username, settings.login_max_failures)], settings.lockout_secs())?;
 
     // 2. Verify the password. For an unknown user a dummy hash is checked, so
     //    the answer takes the same time and reveals nothing.
@@ -300,14 +302,13 @@ pub async fn login(
     let user: User = match user {
         Some(u) if password_ok && u.active => u,
         _ => {
-            state.throttle.record_failure(&username, settings.login_max_failures, settings.lockout_secs());
-            state.throttle.record_failure(&ip_key, ip_limit, settings.lockout_secs());
+            attempt.failed();
             state.db.audit(&username, "login_failed", &format!("ip={ip}"));
             // One generic message for every failure reason.
             return Err(AppError::BadRequest("Wrong username or password".into()));
         }
     };
-    state.throttle.record_success(&username);
+    attempt.succeeded(&[&username]);
 
     // 3. Two-step sign-in (Settings > Security & roles): the password is not enough. The answer
     //    carries a short-lived ticket; POST /api/login/two-factor with the code finishes the sign-in.
@@ -329,7 +330,8 @@ pub async fn login(
     }
 
     // 4. Success: create the session and send the cookie.
-    start_session(&state, user, &headers, &ip, None).await
+    let verified_hash = user.password_hash.clone();
+    start_session(&state, user, &verified_hash, &headers, &ip, None).await
 }
 
 /// How long the code may take to arrive after the password (seconds).
@@ -345,19 +347,30 @@ pub fn setup_material(portal: &str, username: &str, secret: &str) -> Value {
 }
 
 /// Signs `user` in: the session cookie and the answer of /api/me (plus `extra` fields).
+/// `verified_hash` is the password hash the sign-in was checked against.
 async fn start_session(
     state: &AppState,
     user: User,
+    verified_hash: &str,
     headers: &HeaderMap,
     ip: &str,
     extra: Option<(&str, Value)>,
 ) -> AppResult<Response> {
     let settings = state.settings.get();
+    let ttl = settings.session_ttl_secs();
+    let token = state.sessions.issue(user.id, ttl as i64, auth::MAX_SESSIONS_PER_USER);
+    // The password may have been changed (or the account disabled) while it was being checked: the
+    // sessions ended then did not include this one yet. Checked AFTER issuing it: whatever the
+    // order of the two requests, a change written before this read is seen here, and one written
+    // after it is followed by its own revocation, which now includes this session.
+    let still_valid = state.db.get_user(user.id)?.is_some_and(|u| u.active && u.password_hash == verified_hash);
+    if !still_valid {
+        state.sessions.revoke(&token);
+        return Err(AppError::BadRequest("Wrong username or password".into()));
+    }
     state.db.touch_login(user.id)?;
     state.db.audit(&user.username, "login", &format!("ip={ip}{}", if user.two_factor { " (two-step)" } else { "" }));
 
-    let ttl = settings.session_ttl_secs();
-    let token = state.sessions.issue(user.id, ttl as i64, auth::MAX_SESSIONS_PER_USER);
     let secure = auth::cookie_secure(&settings, headers);
     let cookie = auth::session_cookie(&token, ttl, secure);
 
@@ -397,11 +410,17 @@ pub async fn login_two_factor(
     }
     let user_id = state.login_tickets.lookup(&req.ticket).ok_or_else(expired)?;
     let user = state.db.get_user(user_id)?.filter(|u| u.active).ok_or_else(expired)?;
+    // The password this ticket was given for (a reset ends the tickets too, see `start_session`).
+    let verified_hash = user.password_hash.clone();
     let key = format!("2fa:{}", user.id);
-    if let Err(locked) = state.throttle.check(&key) {
-        state.login_tickets.revoke(&req.ticket);
-        return Err(locked);
-    }
+    // Reserved before the code is checked: codes sent all at once are held to the limit.
+    let attempt = match state.throttle.begin(&[(&key, settings.login_max_failures)], settings.lockout_secs()) {
+        Ok(attempt) => attempt,
+        Err(locked) => {
+            state.login_tickets.revoke(&req.ticket);
+            return Err(locked);
+        }
+    };
 
     let now = now_unix();
     let mut recovery_codes = None;
@@ -425,7 +444,11 @@ pub async fn login_two_factor(
             Some(step) => {
                 let codes = totp::new_recovery_codes();
                 let hashes: Vec<String> = codes.iter().map(|c| totp::recovery_hash(c)).collect();
-                state.db.enable_totp(user.id, &pending, step, &hashes)?;
+                // Only if this set-up is still the one waiting: of two confirmations at once, one wins.
+                if !state.db.enable_totp(user.id, &pending, step, &hashes)? {
+                    attempt.succeeded(&[]);
+                    return Err(expired());
+                }
                 // Sessions opened with the password alone, before it was required, end now.
                 state.sessions.revoke_user(user.id);
                 state.weasis_tokens.revoke_user(user.id);
@@ -436,18 +459,20 @@ pub async fn login_two_factor(
             None => false,
         }
     } else {
+        attempt.succeeded(&[]);
         return Err(expired());
     };
 
     if !accepted {
-        state.throttle.record_failure(&key, settings.login_max_failures, settings.lockout_secs());
+        attempt.failed();
         state.db.audit(&user.username, "login_code_failed", &format!("ip={ip}"));
         return Err(AppError::BadRequest("The code is not correct (or was already used). Try the next one.".into()));
     }
-    state.throttle.record_success(&key);
+    attempt.succeeded(&[&key]);
     state.login_tickets.revoke(&req.ticket);
     let user = state.db.get_user(user.id)?.ok_or(AppError::Unauthorized)?;
-    start_session(&state, user, &headers, &ip, recovery_codes.map(|codes| ("recovery_codes", json!(codes)))).await
+    let extra = recovery_codes.map(|codes| ("recovery_codes", json!(codes)));
+    start_session(&state, user, &verified_hash, &headers, &ip, extra).await
 }
 
 /// Ends the session: forgets the token server-side and clears the cookie.

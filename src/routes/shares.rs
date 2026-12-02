@@ -337,8 +337,15 @@ pub async fn delete_ended_copies(state: &AppState) {
     let _running = ONE_AT_A_TIME.lock().await;
     let Ok(due) = state.db.copies_to_delete(now_unix()) else { return };
     for (id, copies) in due {
-        if delete_copies(state, &copies).await && state.db.mark_copies_deleted(id).is_ok() {
+        // Claimed first (it may have been extended since the list was read): from now on the link
+        // cannot be extended, so its studies are never deleted under a link that still works.
+        if !state.db.claim_copies(id, now_unix()).unwrap_or(false) {
+            continue;
+        }
+        if delete_copies(state, &copies).await {
             state.db.audit("portal", "share_copies_deleted", &format!("#{id}: {} anonymized studies", copies.len()));
+        } else {
+            let _ = state.db.release_copies(id); // tried again at the next clean-up
         }
     }
 }
@@ -367,7 +374,21 @@ pub async fn create_multi_share(
     if ids.is_empty() || ids.len() > MAX_STUDIES_PER_LINK {
         return Err(AppError::BadRequest(format!("Choose 1 to {MAX_STUDIES_PER_LINK} studies")));
     }
-    create(state, user, ids, req).await
+    create_detached(state, user, ids, req).await
+}
+
+/// [`create`] in a task of its own, which a closed browser tab cannot cancel half-way: anonymized
+/// copies (made one by one, minutes for big studies) are then always either owned by the link that
+/// was recorded, or deleted again.
+async fn create_detached(
+    state: AppState,
+    user: crate::db::User,
+    ids: Vec<String>,
+    req: CreateShare,
+) -> AppResult<Json<Value>> {
+    tokio::spawn(create(state, user, ids, req))
+        .await
+        .map_err(|e| AppError::Internal(format!("the share task failed: {e}")))?
 }
 
 /// Creates an invitation for a study and returns the link and the password (shown only now).
@@ -378,7 +399,7 @@ pub async fn create_share(
     Json(req): Json<CreateShare>,
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Share)?;
-    create(state, user, vec![id], req).await
+    create_detached(state, user, vec![id], req).await
 }
 
 async fn create(state: AppState, user: crate::db::User, ids: Vec<String>, req: CreateShare) -> AppResult<Json<Value>> {
@@ -428,6 +449,10 @@ async fn create(state: AppState, user: crate::db::User, ids: Vec<String>, req: C
     let note: String = req.note.unwrap_or_default().trim().chars().filter(|c| !c.is_control()).take(120).collect();
     let email = prepare_email(&settings, &user.username, req.email)?;
 
+    // The password first: nothing can fail between making anonymized copies and recording them,
+    // except what deletes them again.
+    let password = sharing::generate_password();
+    let password_hash = auth::hash_password(sharing::normalize_password(&password)).await?;
     let token = sharing::new_token();
     // Anonymized: the link points at copies made for it (the originals stay as they are).
     let owned_copies = if req.anonymize {
@@ -469,8 +494,6 @@ async fn create(state: AppState, user: crate::db::User, ids: Vec<String>, req: C
         .map(|(id, s)| SharedStudy { id: compound(&server, id), uid: s.study_instance_uid.clone() })
         .collect();
 
-    let password = sharing::generate_password();
-    let password_hash = auth::hash_password(sharing::normalize_password(&password)).await?;
     let expires_at = now_unix() + (minutes as i64) * 60;
     let label: String =
         format!("{} | {} | {}", study.patient_name.replace('^', " "), study.study_date, study.study_description)
@@ -490,7 +513,8 @@ async fn create(state: AppState, user: crate::db::User, ids: Vec<String>, req: C
         note: &note,
         max_downloads: downloads as i64,
         extra_studies: &extra,
-        password_copy: settings.share_keep_passwords.then_some(password.as_str()),
+        // Read now, not when the request began: switched off meanwhile, no copy is written.
+        password_copy: state.settings.get().share_keep_passwords.then_some(password.as_str()),
         notify_email: notify_email.as_deref(),
         owned_copies: &owned_copies,
     });
@@ -548,6 +572,7 @@ pub async fn share_qr(
     if !may_manage(&user, &share) {
         return Err(AppError::Denied("You can only print the links you created".into()));
     }
+    on_usable_server(&user, &server_of(&share.study_id))?;
     let settings = state.settings.get();
     feature(settings.share_qr, "QR codes of links are switched off")?;
     if !share.is_active(now_unix()) || settings.share_public_url.is_empty() {
@@ -630,6 +655,25 @@ pub async fn list_shares(State(state): State<AppState>, AuthUser(user): AuthUser
 }
 
 /// May `user` manage this link (show its password, revoke it)? Its creator, or an administrator.
+/// The server (its key) of a link is one this person may still use. An account limited to other
+/// servers since the link was made can no longer extend it, give it a new password, see that
+/// password or print it (through the link, the guest would read that server for them); revoking
+/// stays possible. Administrators reach every server.
+pub(crate) fn on_usable_server(user: &crate::db::User, server: &str) -> AppResult<()> {
+    if user.may_use_server(server) {
+        Ok(())
+    } else {
+        Err(AppError::Denied(
+            "This link is on an Orthanc server your account can no longer use: it can only be revoked".into(),
+        ))
+    }
+}
+
+/// The key of the server a stored study (`id` or `key:id`) is on.
+fn server_of(study: &str) -> String {
+    ResourceRef::try_parse(study).map_or_else(|| crate::settings::MAIN_SERVER.to_string(), |r| r.server)
+}
+
 fn may_manage(user: &crate::db::User, share: &Share) -> bool {
     user.permissions.contains(Permission::Admin) || share.created_by.eq_ignore_ascii_case(&user.username)
 }
@@ -646,6 +690,7 @@ pub async fn show_password(
     if !may_manage(&user, &share) {
         return Err(AppError::Denied("You can only see the passwords of the links you created".into()));
     }
+    on_usable_server(&user, &server_of(&share.study_id))?;
     if !state.settings.get().share_keep_passwords {
         return Err(AppError::Conflict(
             "Showing passwords again is switched off (Settings > Share links): revoke the link and create a new one"
@@ -692,6 +737,7 @@ pub async fn update_share(
     if !may_manage(&user, &share) {
         return Err(AppError::Denied("You can only change the links you created".into()));
     }
+    on_usable_server(&user, &server_of(&share.study_id))?;
     let revoked = || AppError::Conflict("A revoked link cannot be changed: create a new one".into());
     if share.revoked_at.is_some() {
         return Err(revoked());
@@ -737,7 +783,7 @@ pub async fn update_share(
     if req.new_password {
         let new = sharing::generate_password();
         let hash = auth::hash_password(sharing::normalize_password(&new)).await?;
-        let copy = settings.share_keep_passwords.then_some(new.as_str());
+        let copy = state.settings.get().share_keep_passwords.then_some(new.as_str());
         if !state.db.set_share_password(id, &hash, copy)? {
             return Err(revoked());
         }

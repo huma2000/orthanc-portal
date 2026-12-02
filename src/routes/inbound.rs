@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const MB: i64 = 1024 * 1024;
 
@@ -155,7 +156,8 @@ pub async fn create(
     let link = state.db.create_upload_link(&NewUploadLink {
         token: &token,
         password_hash: &hash,
-        password_copy: settings.share_keep_passwords.then_some(password.as_str()),
+        // Read now, not when the request began: switched off meanwhile, no copy is written.
+        password_copy: state.settings.get().share_keep_passwords.then_some(password.as_str()),
         expires_at,
         created_by: &user.username,
         note: &note,
@@ -306,6 +308,7 @@ pub async fn update(
 ) -> AppResult<Json<Value>> {
     require_creator(&state, &user)?;
     let link = managed(&state, &user, id)?;
+    crate::routes::shares::on_usable_server(&user, &link.server)?;
     let settings = state.settings.get();
     let minutes = asked_minutes(req.minutes, None, settings.share_max_hours)?;
     if let Some(mb) = req.max_mb {
@@ -344,6 +347,7 @@ pub async fn show_password(
 ) -> AppResult<Json<Value>> {
     require_creator(&state, &user)?;
     let link = managed(&state, &user, id)?;
+    crate::routes::shares::on_usable_server(&user, &link.server)?;
     if !state.settings.get().share_keep_passwords {
         return Err(AppError::Conflict("Showing passwords again is switched off (Settings > Share links)".into()));
     }
@@ -358,6 +362,7 @@ pub async fn show_password(
 pub async fn qr(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<i64>) -> AppResult<Response> {
     require_creator(&state, &user)?;
     let link = managed(&state, &user, id)?;
+    crate::routes::shares::on_usable_server(&user, &link.server)?;
     let settings = state.settings.get();
     feature(settings.share_qr, "QR codes of links are switched off")?;
     if !link.is_active(now_unix()) || settings.share_public_url.is_empty() {
@@ -453,17 +458,16 @@ pub async fn unlock(
     let ip_limit = max_failures.saturating_mul(4);
     let not_valid = || AppError::BadRequest("The password is not correct, or the link is not valid.".into());
 
-    state.throttle.check(&ip_key)?;
+    state.guest_throttle.check(&ip_key)?;
     if !settings.upload_links || !sharing::is_token_shape(&token) || req.password.chars().count() > 200 {
-        state.throttle.record_failure(&ip_key, ip_limit, lockout);
+        state.guest_throttle.record_failure(&ip_key, ip_limit, lockout);
         return Err(not_valid());
     }
     let Some(link) = state.db.get_upload_link_by_token(&token)? else {
-        state.throttle.record_failure(&ip_key, ip_limit, lockout);
+        state.guest_throttle.record_failure(&ip_key, ip_limit, lockout);
         return Err(not_valid());
     };
     let key = format!("upl:{}", link.id);
-    state.throttle.check(&key)?;
     let now = now_unix();
     if link.revoked_at.is_some() {
         return Err(AppError::Gone("This link is no longer available.".into()));
@@ -471,20 +475,26 @@ pub async fn unlock(
     if now >= link.expires_at {
         return Err(AppError::Gone("This link has expired.".into()));
     }
+    // Reserved before the (slow) password check: guesses sent all at once are held to the limit.
+    let attempt = state.guest_throttle.begin(&[(&ip_key, ip_limit), (&key, max_failures)], lockout)?;
     let who = format!("sender-{}", link.id);
     if !auth::verify_password(Some(link.password_hash.clone()), sharing::normalize_password(&req.password)).await {
-        state.throttle.record_failure(&key, max_failures, lockout);
-        state.throttle.record_failure(&ip_key, ip_limit, lockout);
+        attempt.failed();
         state.db.audit(&who, "upload_link_unlock_failed", &format!("ip={ip}"));
         return Err(AppError::BadRequest("The password is not correct.".into()));
     }
-    state.throttle.record_success(&key);
-    state.db.record_upload_link_access(link.id)?;
-    state.db.audit(&who, "upload_link_unlock", &format!("ip={ip} (#{} {})", link.id, link.note));
+    attempt.succeeded(&[&key]);
 
     // Sending a whole CD can take a while: up to 12 hours, never past the link's end.
     let ttl = (link.expires_at - now).clamp(60, 12 * 3600);
     let session = state.upload_sessions.issue(link.id, ttl, auth::MAX_SESSIONS_PER_USER);
+    // Revoked while the password was being checked? Checked after issuing (see guest::unlock).
+    if !state.db.get_upload_link(link.id)?.is_some_and(|l| l.is_active(now_unix())) {
+        state.upload_sessions.revoke(&session);
+        return Err(AppError::Gone("This link is no longer available.".into()));
+    }
+    state.db.record_upload_link_access(link.id)?;
+    state.db.audit(&who, "upload_link_unlock", &format!("ip={ip} (#{} {})", link.id, link.note));
     let cookie = auth::upload_cookie(&session, ttl as u64, auth::cookie_secure(&settings, &headers));
     let mut response = Json(json!({ "ok": true })).into_response();
     response
@@ -527,6 +537,13 @@ pub async fn file(
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|len| *len > 0)
         .ok_or_else(|| AppError::BadRequest("The size of the file is missing".into()))?;
+    // A few files are read at once by all upload links together (each may hold up to PEEK_LIMIT
+    // in memory while its study is found). The page sends one file at a time.
+    let busy = || AppError::TooManyRequests("Many files are arriving at the moment. Try again in a minute.".into());
+    let peek_slot = tokio::time::timeout(Duration::from_secs(30), PEEKING.acquire())
+        .await
+        .map_err(|_| busy())?
+        .map_err(|_| busy())?;
     let now = now_unix();
     if !state.db.reserve_upload_bytes(link.id, length, now)? {
         return Err(AppError::Denied(
@@ -534,26 +551,94 @@ pub async fn file(
                 .into(),
         ));
     }
+    let reservation = Reservation { db: state.db.clone(), link: link.id, bytes: length, kept: false };
+    // Everything from here runs in its own task, which a client hanging up cannot cancel half-way:
+    // a file Orthanc has received is always checked (and removed again when it went to another
+    // study), and the reserved bytes are always given back when the file is not kept.
+    tokio::spawn(receive(state, link, length, now, body, reservation, peek_slot))
+        .await
+        .map_err(|e| AppError::Internal(format!("the upload task failed: {e}")))?
+}
 
-    // Read the beginning of the file to learn its study BEFORE Orthanc sees it.
+/// The size of a file taken from an upload link's limit. Given back when dropped, unless the file
+/// was kept (`keep`): a refused file, an error or an interrupted transfer all end up here.
+struct Reservation {
+    db: crate::db::Db,
+    link: i64,
+    bytes: i64,
+    kept: bool,
+}
+
+impl Reservation {
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = self.db.refund_upload_bytes(self.link, self.bytes);
+        }
+    }
+}
+
+/// Files whose study is being looked for, at most, at the same time (see [`PEEK_LIMIT`]).
+static PEEKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+/// The study of a file must be found within this time (a client sending its first bytes very
+/// slowly would otherwise hold its buffer and its slot for hours).
+const PEEK_DEADLINE: Duration = Duration::from_secs(60);
+/// The beginning of a file is looked at again only after this much more has arrived: walking it
+/// after every small piece would cost time proportional to the square of its size.
+const PEEK_STRIDE: usize = 16 * 1024;
+/// After the beginning, a file whose next bytes do not come within this time is abandoned.
+const BODY_IDLE: Duration = Duration::from_secs(120);
+
+/// The work of [`file`] once the bytes are reserved (in a task of its own).
+async fn receive(
+    state: AppState,
+    link: UploadLink,
+    length: i64,
+    now: i64,
+    body: Body,
+    reservation: Reservation,
+    peek_slot: tokio::sync::SemaphorePermit<'static>,
+) -> AppResult<Json<Value>> {
+    // Read the beginning of the file to learn its study BEFORE Orthanc sees it. The buffer never
+    // holds more than PEEK_LIMIT: the rest of a piece that goes past it is kept aside, not copied.
     let mut stream = body.into_data_stream();
-    let mut head: Vec<u8> = Vec::new();
+    let mut head: Vec<u8> = Vec::with_capacity((length as usize).min(PEEK_LIMIT));
+    let mut beyond: Option<axum::body::Bytes> = None;
+    let mut next_look = 132; // the preamble and "DICM"
+    let deadline = tokio::time::Instant::now() + PEEK_DEADLINE;
     let uid = loop {
-        match crate::dicom_peek::study_uid(&head) {
-            Peek::Found(uid) => break Some(uid),
-            Peek::Unreadable => break None,
-            Peek::NeedMore if head.len() >= PEEK_LIMIT || head.len() as i64 >= length => break None,
-            Peek::NeedMore => match stream.next().await {
-                Some(Ok(chunk)) => head.extend_from_slice(&chunk),
-                Some(Err(_)) | None => {
-                    let _ = state.db.refund_upload_bytes(link.id, length);
-                    return Err(AppError::BadRequest("The file did not arrive completely".into()));
+        let all_read = head.len() >= PEEK_LIMIT || head.len() as i64 >= length;
+        if all_read || head.len() >= next_look {
+            match crate::dicom_peek::study_uid(&head) {
+                Peek::Found(uid) => break Some(uid),
+                Peek::Unreadable => break None,
+                Peek::NeedMore if all_read => break None,
+                Peek::NeedMore => next_look = head.len() + PEEK_STRIDE,
+            }
+        }
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let room = PEEK_LIMIT - head.len();
+                if chunk.len() > room {
+                    head.extend_from_slice(&chunk[..room]);
+                    beyond = Some(chunk.slice(room..));
+                } else {
+                    head.extend_from_slice(&chunk);
                 }
-            },
+            }
+            Ok(Some(Err(_))) | Ok(None) => {
+                return Err(AppError::BadRequest("The file did not arrive completely".into()));
+            }
+            Err(_) => return Err(AppError::BadRequest("The file arrived too slowly".into())),
         }
     };
+    drop(peek_slot);
     let refuse = |reason: &'static str| -> AppResult<Json<Value>> {
-        let _ = state.db.refund_upload_bytes(link.id, length);
         state.db.record_upload_file(link.id, None, now)?;
         Ok(Json(json!({ "accepted": false, "reason": reason })))
     };
@@ -570,8 +655,21 @@ pub async fn file(
         return refuse("already_in_archive");
     }
 
-    // The bytes read so far, then the rest as it arrives.
-    let rest = futures_util::stream::iter([Ok::<_, axum::Error>(axum::body::Bytes::from(head))]).chain(stream);
+    // The bytes read so far, then the rest as it arrives (abandoned if it stops arriving: the
+    // transfer to Orthanc then fails, and nothing is stored).
+    let idle = futures_util::stream::unfold(Some(stream), |state| async move {
+        let mut stream = state?;
+        match tokio::time::timeout(BODY_IDLE, stream.next()).await {
+            Ok(Some(item)) => Some((item, Some(stream))),
+            Ok(None) => None,
+            Err(_) => {
+                let stalled = std::io::Error::new(std::io::ErrorKind::TimedOut, "the file stopped arriving");
+                Some((Err(axum::Error::new(stalled)), None))
+            }
+        }
+    });
+    let first = [Some(axum::body::Bytes::from(head)), beyond].into_iter().flatten().map(Ok::<_, axum::Error>);
+    let rest = futures_util::stream::iter(first).chain(idle);
     // Into the link's server (checked when the link was made).
     let orthanc = state.orthancs.stored(&link.server)?;
     match orthanc.upload_instance(reqwest::Body::wrap_stream(rest), Some(length as u64)).await {
@@ -581,21 +679,20 @@ pub async fn file(
             // The file was let in for the StudyInstanceUID read above. Orthanc reads it with its own
             // DICOM parser: check it filed the file under that same study (once per study of the
             // link), so a file crafted to read differently cannot add images to a study already in
-            // the archive. When it did not, an image Orthanc just stored is removed again.
+            // the archive. When it did not (or that cannot be checked now), an image Orthanc just
+            // stored is removed again.
             if is_new {
-                let filed = match filed_under(&orthanc, &study, &uid).await {
-                    Ok(filed) => filed,
-                    Err(e) => {
-                        let _ = state.db.refund_upload_bytes(link.id, length);
-                        return Err(e);
-                    }
-                };
-                if !filed {
+                let filed = filed_under(&orthanc, &study, &uid).await;
+                if !matches!(filed, Ok(true)) {
                     if result["Status"].as_str() == Some("Success") {
                         if let Some(instance) = result["ID"].as_str().filter(|i| crate::util::is_valid_orthanc_id(i)) {
                             let _ = orthanc.delete(&format!("/instances/{instance}")).await;
                         }
                     }
+                    let Ok(false) = filed else {
+                        // Orthanc did not answer the check: the sender may try this file again.
+                        return Err(filed.err().unwrap_or(AppError::Internal("unexpected check result".into())));
+                    };
                     state.db.audit(
                         &format!("sender-{}", link.id),
                         "upload_link_refused",
@@ -605,6 +702,7 @@ pub async fn file(
                 }
             }
             state.db.record_upload_file(link.id, (!study.is_empty()).then_some(study.as_str()), now)?;
+            reservation.keep();
             if is_new {
                 let settings = state.settings.get();
                 if !link.label.is_empty() && settings.labels_enabled && crate::util::is_valid_orthanc_id(&study) {
@@ -619,15 +717,8 @@ pub async fn file(
             notify_received(&state, &link, length);
             Ok(Json(json!({ "accepted": true })))
         }
-        Err(AppError::BadRequest(_)) => {
-            let _ = state.db.refund_upload_bytes(link.id, length);
-            state.db.record_upload_file(link.id, None, now)?;
-            Ok(Json(json!({ "accepted": false, "reason": "not_dicom" })))
-        }
-        Err(e) => {
-            let _ = state.db.refund_upload_bytes(link.id, length);
-            Err(e)
-        }
+        Err(AppError::BadRequest(_)) => refuse("not_dicom"),
+        Err(e) => Err(e),
     }
 }
 

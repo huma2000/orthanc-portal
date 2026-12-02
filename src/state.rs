@@ -40,6 +40,9 @@ pub struct AppState {
     pub upload_sessions: TokenStore,
     /// Brute-force protection for the login form.
     pub throttle: LoginThrottle,
+    /// The same for the internet side (share and upload link passwords), kept apart: visitors from
+    /// the internet can never fill the staff's throttle, nor lock staff sign-ins out.
+    pub guest_throttle: LoginThrottle,
     /// Starts, stops and moves the HTTP listeners (used by the Settings screen).
     pub listeners: ListenerManager,
     /// Memory cache of the generated preview thumbnails.

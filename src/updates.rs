@@ -151,13 +151,10 @@ pub async fn check(state: &AppState) -> Value {
         // A release description is a few kilobytes: a bigger answer is refused (a mirror set
         // with UPDATE_CHECK_URL could send anything).
         const MAX_ANSWER: usize = 2 * 1024 * 1024;
-        if answer.content_length().is_some_and(|n| n > MAX_ANSWER as u64) {
-            return Err("GitHub's answer is too big".to_string());
-        }
-        let bytes = answer.bytes().await.map_err(|e| format!("GitHub's answer could not be read: {e}"))?;
-        if bytes.len() > MAX_ANSWER {
-            return Err("GitHub's answer is too big".to_string());
-        }
+        let bytes = crate::util::read_capped(answer, MAX_ANSWER)
+            .await
+            .map_err(|e| format!("GitHub's answer could not be read: {e}"))?
+            .ok_or_else(|| "GitHub's answer is too big".to_string())?;
         let body: Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("GitHub's answer could not be read: {e}"))?;
         release_from(&body)

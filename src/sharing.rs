@@ -247,22 +247,32 @@ impl MemberCache {
         self.remember_all(share_id, [member], now);
     }
 
-    /// Remembers several checks at once (all the images of a series), under one lock.
+    /// Remembers several checks at once (all the images of a series, then the "whole series"
+    /// mark), under one lock. Room is made ONCE for the whole batch, never in the middle of it: a
+    /// mark stored without the images before it would send every one of those images to Orthanc
+    /// on its own, and scanning the map at every insert near the cap would hold the lock that
+    /// every guest request needs. A batch larger than the cache is not remembered at all.
     pub fn remember_all<M: std::borrow::Borrow<Member>>(
         &self,
         share_id: i64,
         members: impl IntoIterator<Item = M>,
         now: i64,
     ) {
+        // The keys are computed before the lock is taken.
+        let keys: Vec<u128> = members.into_iter().map(|m| m.borrow().key(share_id)).collect();
+        if keys.len() > MEMBER_CACHE_MAX {
+            return;
+        }
         let mut map = self.map();
-        for member in members {
-            if map.len() >= MEMBER_CACHE_MAX {
-                map.retain(|_, expires| *expires > now);
-                if map.len() >= MEMBER_CACHE_MAX {
-                    map.clear();
-                }
+        if map.len() + keys.len() > MEMBER_CACHE_MAX {
+            map.retain(|_, expires| *expires > now);
+            // Still crowded: start afresh, leaving room for many batches before the next scan.
+            if map.len() + keys.len() > MEMBER_CACHE_MAX * 3 / 4 {
+                map.clear();
             }
-            map.insert(member.borrow().key(share_id), now + MEMBER_TTL_SECS);
+        }
+        for key in keys {
+            map.insert(key, now + MEMBER_TTL_SECS);
         }
     }
 }

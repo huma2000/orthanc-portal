@@ -27,7 +27,7 @@ use crate::state::AppState;
 use crate::util::feature;
 use axum::extract::{Path, State};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -453,7 +453,9 @@ pub async fn add_series(
     if kinds.iter().any(|k| (*k == Some("pdf")) != pdf) {
         return Err(AppError::BadRequest("A series is either PDF files or pictures, not both".into()));
     }
-    let description = req.description.trim();
+    drop(kinds);
+    let AddSeries { description, files } = req;
+    let description = description.trim();
     check_value("SeriesDescription", description)?;
     let description = if description.is_empty() {
         if pdf {
@@ -465,25 +467,52 @@ pub async fn add_series(
         description
     };
 
-    // The study must exist (and gives the line of the audit log).
-    let what = describe_study(&orthanc, &resource).await;
-    orthanc.get_json(&format!("/studies/{id}")).await?;
+    // The study must exist (one read, which also gives the line of the audit log).
+    let study = StudySummary::from_orthanc(&orthanc.get_json(&format!("/studies/{id}")).await?);
+    let what = format!(
+        "{} ({} | {} | {})",
+        resource.compound(),
+        study.patient_name.replace('^', " "),
+        study.study_date,
+        study.study_description
+    );
 
     let series_uid = new_uid();
     let modality = if pdf { "DOC" } else { "OT" };
     let mut created = 0;
-    for (n, file) in req.files.iter().enumerate() {
-        let body = json!({
-            "Parent": id,
-            "Tags": {
-                "Modality": modality,
-                "SeriesDescription": description,
-                "SeriesInstanceUID": series_uid,
-                "SeriesNumber": "9000",
-                "InstanceNumber": (n + 1).to_string(),
+    // What /tools/create-dicom receives, borrowing the file (no copy of it in a JSON value). Each
+    // file is let go as soon as it is sent.
+    #[derive(Serialize)]
+    struct CreateDicom<'a> {
+        #[serde(rename = "Parent")]
+        parent: &'a str,
+        #[serde(rename = "Tags")]
+        tags: Tags<'a>,
+        #[serde(rename = "Content")]
+        content: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Tags<'a> {
+        modality: &'a str,
+        series_description: &'a str,
+        #[serde(rename = "SeriesInstanceUID")]
+        series_instance_uid: &'a str,
+        series_number: &'a str,
+        instance_number: String,
+    }
+    for (n, file) in files.into_iter().enumerate() {
+        let body = CreateDicom {
+            parent: &id,
+            tags: Tags {
+                modality,
+                series_description: description,
+                series_instance_uid: &series_uid,
+                series_number: "9000",
+                instance_number: (n + 1).to_string(),
             },
-            "Content": file,
-        });
+            content: &file,
+        };
         orthanc.post_json("/tools/create-dicom", &body).await?;
         created += 1;
     }

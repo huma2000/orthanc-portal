@@ -161,14 +161,14 @@ impl ThumbnailCache {
 }
 
 /// Instances to try for a series, best first: the middle one, then the first and the last.
-fn candidates(ids: &[String]) -> Vec<&String> {
-    let mut chosen: Vec<&String> = Vec::new();
+fn candidates<'a>(ids: &[&'a str]) -> Vec<&'a str> {
+    let mut chosen: Vec<&'a str> = Vec::new();
     if ids.is_empty() {
         return chosen;
     }
     for index in [ids.len() / 2, 0, ids.len() - 1] {
-        if !chosen.contains(&&ids[index]) {
-            chosen.push(&ids[index]);
+        if !chosen.contains(&ids[index]) {
+            chosen.push(ids[index]);
         }
     }
     chosen
@@ -178,11 +178,16 @@ fn candidates(ids: &[String]) -> Vec<&String> {
 /// A series that does not exist gives `Err(NotFound)`.
 pub async fn series_thumbnail(orthanc: &OrthancClient, series_id: &str, width: u32) -> AppResult<Option<Thumb>> {
     let series = orthanc.get_json(&format!("/series/{series_id}")).await?;
-    let ids: Vec<String> = series["Instances"]
-        .as_array()
-        .map(|items| items.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
-        .unwrap_or_default();
+    middle_image(orthanc, &series, width).await
+}
 
+/// The preview of an expanded series (`{"Instances": [ids...]}`): its middle image, else the first
+/// or the last.
+async fn middle_image(orthanc: &OrthancClient, series: &serde_json::Value, width: u32) -> AppResult<Option<Thumb>> {
+    let ids: Vec<&str> = series["Instances"]
+        .as_array()
+        .map(|items| items.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
     for instance in candidates(&ids) {
         if let Some((bytes, content_type)) = orthanc.rendered_image(instance, width).await? {
             return Ok(Some(Thumb { bytes, content_type }));
@@ -195,8 +200,8 @@ pub async fn series_thumbnail(orthanc: &OrthancClient, series_id: &str, width: u
 pub async fn study_thumbnail(orthanc: &OrthancClient, study_id: &str, width: u32) -> AppResult<Option<Thumb>> {
     let series_list = orthanc.get_json(&format!("/studies/{study_id}/series")).await?;
 
-    // (number of images, series number, Orthanc id) of every series that holds pictures.
-    let mut options: Vec<(usize, i64, String)> = series_list
+    // (number of images, series number, the series) of every series that holds pictures.
+    let mut options: Vec<(usize, i64, &serde_json::Value)> = series_list
         .as_array()
         .map(|items| {
             items
@@ -205,14 +210,13 @@ pub async fn study_thumbnail(orthanc: &OrthancClient, study_id: &str, width: u32
                     let modality = s["MainDicomTags"]["Modality"].as_str().unwrap_or_default().to_uppercase();
                     !NON_IMAGE_MODALITIES.contains(&modality.as_str())
                 })
-                .filter_map(|s| {
-                    let id = s["ID"].as_str()?.to_string();
+                .map(|s| {
                     let images = s["Instances"].as_array().map(|a| a.len()).unwrap_or(0);
                     let number = s["MainDicomTags"]["SeriesNumber"]
                         .as_str()
                         .and_then(|n| n.trim().parse::<i64>().ok())
                         .unwrap_or(i64::MAX);
-                    Some((images, number, id))
+                    (images, number, s)
                 })
                 .collect()
         })
@@ -222,9 +226,10 @@ pub async fn study_thumbnail(orthanc: &OrthancClient, study_id: &str, width: u32
     options.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
     // Try the three best series: a study whose biggest series cannot be decoded
-    // (unsupported compression...) should still get a picture from another one.
-    for (_, _, series_id) in options.into_iter().take(3) {
-        if let Some(thumb) = series_thumbnail(orthanc, &series_id, width).await? {
+    // (unsupported compression...) should still get a picture from another one. Their images are
+    // already listed in the answer above: no need to ask for each series again.
+    for (_, _, series) in options.into_iter().take(3) {
+        if let Some(thumb) = middle_image(orthanc, series, width).await? {
             return Ok(Some(thumb));
         }
     }

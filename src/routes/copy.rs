@@ -83,14 +83,33 @@ pub async fn copy_study(
         user.require_or_admin(Permission::Delete)?;
         feature(state.settings.get().allow_delete, "Deleting is switched off")?;
     }
+    let slot = try_slot()?;
     let (transfer_id, total) =
-        start_copy(&state, &user.username, source, study, &req.server, target, req.delete_original).await?;
+        start_copy(&state, &user.username, source, study, &req.server, target, req.delete_original, slot).await?;
     Ok(Json(json!({ "transfer_id": transfer_id, "images": total })))
+}
+
+/// The copies that may run at the same time: a copy holds one slot from its start to its end.
+static COPY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_RUNNING);
+
+/// A copy slot now, or "too many copies" (a person's request).
+pub fn try_slot() -> AppResult<tokio::sync::SemaphorePermit<'static>> {
+    COPY_SLOTS.try_acquire().map_err(|_| {
+        AppError::TooManyRequests(format!(
+            "{MAX_RUNNING} copies are running already: try again when one has finished (Transfers)"
+        ))
+    })
+}
+
+/// A copy slot, once one is free (a background task, which must not drop its study).
+pub async fn wait_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    COPY_SLOTS.acquire().await.ok()
 }
 
 /// Starts copying a study to the server `target_key` (checked by the caller: a person's request,
 /// or an auto-forward rule) and records it in the Transfers list. Gives the transfer's ID and the
-/// number of images.
+/// number of images. `slot` (see [`try_slot`]) is held until the copy ends.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_copy(
     state: &AppState,
     username: &str,
@@ -99,6 +118,7 @@ pub async fn start_copy(
     target_key: &str,
     target: OrthancClient,
     delete: bool,
+    slot: tokio::sync::SemaphorePermit<'static>,
 ) -> AppResult<(i64, u64)> {
     let summary = StudySummary::from_orthanc(&source.get_json(&format!("/studies/{}", study.id)).await?);
     // The IDs of the images, from the study's series (each lists its images by ID): much smaller
@@ -124,11 +144,6 @@ pub async fn start_copy(
             .chars()
             .take(160)
             .collect();
-    if running().len() >= MAX_RUNNING {
-        return Err(AppError::TooManyRequests(format!(
-            "{MAX_RUNNING} copies are running already: try again when one has finished (Transfers)"
-        )));
-    }
     let job = format!("copy-{}", &crate::sharing::new_token()[..16]);
     let transfer_id = state.db.add_transfer(username, &study.compound(), &label, target_key, &job, "copy")?;
     let total = images.len() as u64;
@@ -143,7 +158,7 @@ pub async fn start_copy(
             if delete { ", then deleted from its server" } else { "" }
         ),
     );
-    let task = Copy { state: state.clone(), transfer_id, source, target, study, images, delete };
+    let task = Copy { state: state.clone(), transfer_id, source, target, study, images, delete, _slot: slot };
     tokio::spawn(task.run(username.to_string(), label));
     Ok((transfer_id, total))
 }
@@ -157,19 +172,19 @@ struct Copy {
     study: ResourceRef,
     images: Vec<String>,
     delete: bool,
+    /// Released when the copy (and so this value) ends.
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Copy {
-    async fn run(mut self, username: String, label: String) {
+    async fn run(self, username: String, label: String) {
         let total = self.images.len() as u64;
-        let images = std::mem::take(&mut self.images);
         let (source, target, id) = (&self.source, &self.target, self.transfer_id);
         let mut first_error: Option<String> = None;
-        let mut outcomes = stream::iter(images)
-            .map(|image| {
-                let (source, target) = (source.clone(), target.clone());
-                async move { copy_image(&source, &target, &image).await }
-            })
+        // By index, so the list of images is borrowed, never copied.
+        let images = &self.images;
+        let mut outcomes = stream::iter(0..images.len())
+            .map(|i| copy_image(source, target, &images[i]))
             .buffer_unordered(PARALLEL_IMAGES);
         while let Some(outcome) = outcomes.next().await {
             let mut map = running();
@@ -185,24 +200,64 @@ impl Copy {
                 first_error.get_or_insert_with(|| e.to_string());
             }
         }
-        let progress = running().remove(&id);
+        drop(outcomes);
+        // The copy stays in RUNNING until its outcome is saved: the Transfers list takes a copy
+        // that is neither there nor finished for one cut off by a restart.
+        let progress = running().get(&id).copied();
         let failed = progress.map_or(0, |p| p.failed);
-        let runtime = progress.map_or(0.0, |p| p.started.elapsed().as_secs_f64());
         let (state, error) = match first_error {
             Some(e) => ("Failure", Some(format!("{failed} of {total} images could not be copied: {e}"))),
-            None if self.delete => match source.delete(&format!("/studies/{}", self.study.id)).await {
-                Ok(()) | Err(AppError::NotFound) => {
+            None if self.delete => match delete_copied(source, &self.images, &self.study.id).await {
+                Ok(true) => {
                     self.state.db.audit(&username, "delete_studies", &format!("{label} (moved to another server)"));
                     ("Success", None)
+                }
+                Ok(false) => {
+                    self.state.db.audit(
+                        &username,
+                        "delete_instances",
+                        &format!("{label} (moved to another server; images that arrived meanwhile were kept)"),
+                    );
+                    (
+                        "Success",
+                        Some("Copied. Images that arrived during the copy were kept on the original server: copy the study again to move them too".to_string()),
+                    )
                 }
                 Err(e) => ("Success", Some(format!("Copied, but the original could not be deleted: {e}"))),
             },
             None => ("Success", None),
         };
+        let runtime = progress.map_or(0.0, |p| p.started.elapsed().as_secs_f64());
         let info = json!({ "instances": total, "failed": failed, "runtime": runtime }).to_string();
         if let Err(e) = self.state.db.set_transfer_final(id, state, error.as_deref(), &info) {
             tracing::error!("copy {id}: its outcome could not be saved: {e}");
         }
+        running().remove(&id);
+    }
+}
+
+/// Deletes the images that were copied from the original server, and only those: images that
+/// arrived while the copy ran were not copied and must stay. Orthanc removes a series and a study
+/// once their last image is gone. `true` when the whole study went (nothing arrived meanwhile).
+async fn delete_copied(source: &OrthancClient, images: &[String], study: &str) -> AppResult<bool> {
+    // One request for all of them (Orthanc's bulk delete), else one per image, a few at a time.
+    if source.post_json("/tools/bulk-delete", &json!({ "Resources": images })).await.is_err() {
+        let results: Vec<AppResult<()>> = stream::iter(0..images.len())
+            .map(|i| async move {
+                match source.delete(&format!("/instances/{}", images[i])).await {
+                    Ok(()) | Err(AppError::NotFound) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })
+            .buffer_unordered(PARALLEL_IMAGES)
+            .collect()
+            .await;
+        results.into_iter().collect::<AppResult<Vec<()>>>()?;
+    }
+    match source.get_json(&format!("/studies/{study}")).await {
+        Err(AppError::NotFound) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

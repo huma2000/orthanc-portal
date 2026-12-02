@@ -1363,6 +1363,22 @@ impl Settings {
         self.upload_link_label = self.upload_link_label.trim().to_string();
         self.cd_viewer_dir = self.cd_viewer_dir.trim().to_string();
         self.backup_dir = self.backup_dir.trim().to_string();
+        // Each rule needs its own name: "already emailed about this study" is remembered per rule
+        // name, so a second rule with the same name would never email. A later duplicate (a rule
+        // copied without renaming it, also in settings saved by earlier versions) becomes "Name (2)".
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for rule in &mut self.forward_rules {
+            let base = rule.name.trim().to_string();
+            let mut name = base.clone();
+            let mut n = 2;
+            while !taken.insert(name.to_lowercase()) {
+                let suffix = format!(" ({n})");
+                let room = 60usize.saturating_sub(suffix.chars().count());
+                name = format!("{}{suffix}", base.chars().take(room).collect::<String>().trim_end());
+                n += 1;
+            }
+            rule.name = name;
+        }
         for rule in &mut self.forward_rules {
             rule.name = rule.name.trim().to_string();
             rule.calling_aet = rule.calling_aet.trim().to_string();
@@ -1770,9 +1786,13 @@ impl Settings {
         if self.forward_rules.len() > 50 {
             return bad("At most 50 forwarding rules".into());
         }
+        let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
         for rule in &self.forward_rules {
             if !(1..=60).contains(&rule.name.chars().count()) || has_control(&rule.name) {
                 return bad("Each forwarding rule needs a name of 1 to 60 characters".into());
+            }
+            if !names.insert(rule.name.to_lowercase()) {
+                return bad(format!("Two forwarding rules are named '{}': give each rule its own name", rule.name));
             }
             if rule.target.is_empty() && rule.notify.is_empty() {
                 return bad(format!(
@@ -2171,6 +2191,22 @@ mod tests {
     fn the_defaults_are_valid() {
         assert!(Settings::defaults().validate().is_ok());
         assert_eq!(Settings::defaults().visible_modality_buttons().len(), 9);
+    }
+
+    /// Two forwarding rules with the same name: the later one is renamed (its emails would
+    /// otherwise count as already sent), also when the settings were saved by an earlier version.
+    #[test]
+    fn forwarding_rules_get_their_own_names() {
+        let rules = json!({ "forward_rules": [
+            { "name": "Urgent CT", "target": "ris" },
+            { "name": "urgent ct", "target": "ris" },
+            { "name": "Urgent CT", "target": "ris" },
+        ] });
+        let saved = Settings::defaults().with_patch(&rules).unwrap();
+        let names: Vec<&str> = saved.forward_rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Urgent CT", "urgent ct (2)", "Urgent CT (3)"]);
+        let loaded = Settings::merged_with_stored(Settings::defaults(), Some(rules.to_string()));
+        assert_eq!(loaded.forward_rules.len(), 3, "kept on load, renamed");
     }
 
     /// The audit log is kept 15 days unless an administrator chose otherwise; a saved value
