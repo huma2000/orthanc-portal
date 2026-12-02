@@ -95,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
     // 1. Load `.env` if present (ignored when absent), then start logging.
     //    Log level can be changed with RUST_LOG, e.g. RUST_LOG=debug.
     let _ = dotenvy::dotenv();
+    routes::about::mark_started(); // "running since" in Settings > About
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         // Colour codes only when a person is watching a terminal, not in log files / Docker logs.

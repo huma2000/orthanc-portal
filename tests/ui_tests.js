@@ -120,7 +120,7 @@ async function newLink(admin, body) {
   await until(() => admin.$("form.settings-form"), 6000);
   const subtab = (name) => admin.$$(".subtabs [role=tab]").find((b) => b.textContent === name);
   const visibleSections = () => admin.$$("section.settings-section").filter((s) => !s.hidden).map((s) => s.querySelector("h2").textContent);
-  check("Settings tabs", admin.$$(".subtabs [role=tab]").map((b) => b.textContent).join() === "General,Appearance,Search & labels,Features,Orthanc,Network & sharing,Security & roles,Auto-forward,Backups,Users,DICOM nodes,Audit log,Jobs,System,Statistics",
+  check("Settings tabs", admin.$$(".subtabs [role=tab]").map((b) => b.textContent).join() === "General,Appearance,Search & labels,Features,Orthanc,Network & sharing,Security & roles,Auto-forward,Backups,Users,DICOM nodes,Audit log,Jobs,System,Statistics,About",
     admin.$$(".subtabs [role=tab]").map((b) => b.textContent).join());
   check("no stray 'null' text on the page (it used to appear under the title)",
     !admin.$$("main *").some((el) => Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim() === "null")));
@@ -566,6 +566,24 @@ async function newLink(admin, body) {
   f.click(f.$$(".subtabs [role=tab]").find((b) => b.textContent === "Features"));
   const shownSections = f.$$("section.settings-section").filter((s) => !s.hidden).map((s) => s.querySelector("h2").textContent).join();
   check("Settings > Features: the optional features and the viewers", shownSections === "Optional features,More viewers", shownSections);
+  f.click(f.$$(".subtabs [role=tab]").find((b) => b.textContent === "About")); await until(() => /Third-party software/.test(f.text()), 6000);
+  {
+    const version = fs.readFileSync(path.join(__dirname, "..", "Cargo.toml"), "utf8").match(/^version = "([^"]+)"/m)[1];
+    const about = f.text();
+    // Read from the About screen's own sections (the hidden form tabs stay on the page).
+    const panel = (title) => f.$$("main section.panel").find((s) => (s.querySelector("h2") || {}).textContent === title);
+    const orthancRows = panel("Orthanc servers") ? Array.from(panel("Orthanc servers").querySelectorAll("tbody tr")) : [];
+    const licence = panel("Licence") ? panel("Licence").textContent : "";
+    check("Settings > About: the version, the licence and the Orthanc server", about.includes(version)
+      && /BSD 3-Clause License/.test(licence) && /Copyright \(c\) 2026, Huma2000/.test(licence)
+      && orthancRows.length > 0 && /1\.12\.10/.test(orthancRows[0].cells[1].textContent), orthancRows.length + " servers; " + licence.slice(0, 120));
+    const libraries = () => f.$$("main details tbody tr").length;
+    const all = libraries();
+    const libraryFilter = f.$("main input[type=search]");
+    libraryFilter.value = "axum"; libraryFilter.dispatchEvent(new f.window.Event("input"));
+    check("...the libraries the program is built from, with a filter", all > 100 && libraries() >= 1 && libraries() < all && f.$$("main details tbody tr").every((tr) => /axum/.test(tr.textContent)), `${all} -> ${libraries()}`);
+    check("...and the link to their notices, for this version", !!f.$("main a[href='/api/admin/about/third-party-licenses?v=" + version + "']"));
+  }
   f.click(f.$$(".subtabs [role=tab]").find((b) => b.textContent === "System")); await until(() => /Plugins \(/.test(f.text()), 6000);
   check("Configuration > System: version, counts and plugins", /1\.12\.10/.test(f.text()) && /Plugins \(3\)/.test(f.text()));
   await until(() => /Orthanc log/.test(f.text()) && /Settings > Orthanc/.test(f.$("#orthanc-log").textContent), 6000);

@@ -18,14 +18,17 @@ RUN mkdir src \
  && rm -rf src target/release/.fingerprint/orthanc-portal-*
 
 # 1b. Now the program itself. The web UI (HTML/CSS/JS) is embedded in the executable
-#     at compile time, hence the `static` folder.
+#     at compile time, hence the `static` folder; so are the licence and the notices of
+#     the libraries (shown in Settings > About).
 COPY src ./src
 COPY static ./static
+COPY LICENSE THIRD-PARTY-LICENSES.txt ./
 # `touch`: COPY keeps the files' original dates, which can be OLDER than the placeholder
 # built in 1a; Cargo would then think the program is up to date and ship the empty
 # `fn main() {}` (a container that exits at once with no log). The size check stops
 # the build if that ever happens again.
 RUN find src static -type f -exec touch {} + \
+ && touch LICENSE THIRD-PARTY-LICENSES.txt \
  && cargo build --release \
  && test "$(stat -c %s target/release/orthanc-portal)" -gt 2000000
 

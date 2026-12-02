@@ -978,6 +978,14 @@ ok "deleting it" "$(code $F $PL DELETE /api/worklists/$(body $F $PL /api/worklis
 ok "needs the worklists permission (403)" "$(code $F $RD GET /api/worklists)" "403"
 put $A '{"worklists_enabled":false}' > /dev/null
 
+echo "-- Settings > About"
+VERSION=$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)
+ok "the version, licence and project of the portal" "$(body $F $A /api/admin/about | py "(d['version'], d['license']['spdx'], d['license']['copyright'], d['repository'])")" "('$VERSION', 'BSD-3-Clause', 'Copyright (c) 2026, Huma2000', 'https://github.com/huma2000/orthanc-portal')"
+ok "...each Orthanc server with its version" "$(body $F $A /api/admin/about | py "[(s['key'], s['reachable'], s['version']) for s in d['orthanc']][:1]")" "[('main', True, '1.12.10')]"
+ok "...the software it is built from, with their licences" "$(body $F $A /api/admin/about | py "(len(d['third_party']['crates']) > 100, [c['licence'] for c in d['third_party']['crates'] if c['name'] == 'axum'])")" "(True, ['MIT'])"
+ok "...the notices as plain text" "$(body $F $A /api/admin/about/third-party-licenses | head -1)" "Third-party software in Orthanc Portal"
+ok "...administrators only (403)" "$(code $F $V GET /api/admin/about)/$(code $F $V GET /api/admin/about/third-party-licenses)" "403/403"
+
 echo "-- Configuration > System and Jobs"
 ok "System: version and counts" "$(body $F $A /api/admin/system | py "d['system']['version']+' '+str(d['statistics']['CountStudies'])")" "1.12.10 1"
 ok "...the plugins with their version" "$(body $F $A /api/admin/system | py "','.join(p['name']+'='+p['version'] for p in d['plugins'])")" "dicom-web=1.0,ohif=1.0,explorer.html=1.0"

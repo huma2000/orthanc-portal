@@ -349,6 +349,7 @@ screens whose changes apply at once.
 | **Audit log** | Every change above is recorded (setting names only, never values or passwords) |
 | **Jobs** | Every Orthanc job (sending, retrieving, modifying, archives...): state, progress, run time, what it works on; **Pause**, **Resume**, **Cancel**, **Retry** |
 | **System** | Orthanc's version, database, DICOM AE title and port, storage limits; the numbers of patients, studies, series and images and the disk used; every plugin with its version; Orthanc's **log level** (default / verbose / trace); its Prometheus **metrics**; when switched on, a read-only view of **any address of Orthanc's REST API**; and at the bottom **Orthanc's log** (see below) |
+| **About** | The portal's version and build, how it was installed, how long it has been running, its database file and size; each Orthanc server with its version; the portal's licence (BSD 3-Clause) with its full text; the libraries it is built from with their licences, and their full notices (all built into the program, so available without internet access) |
 
 In the rest of this document *Settings > Share links* means the **Share links** section (here in the
 *Network & sharing* tab), and so on. The red "Orthanc" notice and the *Share...* dialog open the right tab.

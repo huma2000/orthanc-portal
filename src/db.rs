@@ -645,6 +645,13 @@ impl Db {
         Ok(Self { conn: Arc::new(Mutex::new(conn)), path: Arc::new(path.to_string()) })
     }
 
+    /// The database file and the space it takes (with its journal), for Settings > About.
+    pub fn file_info(&self) -> (String, u64) {
+        let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let path = self.path.as_str();
+        (path.to_string(), size(path) + size(&format!("{path}-wal")))
+    }
+
     /// The folder of the database file: where the portal may write (backups made for a download,
     /// patient CD exports being assembled). In Docker this is the `/data` volume.
     pub fn data_dir(&self) -> std::path::PathBuf {

@@ -4754,6 +4754,7 @@ const SETTINGS_TABS = [
   { id: "jobs", label: "Jobs", build: buildJobsView, when: () => !!opts().jobs_page },
   { id: "system", label: "System", build: buildSystemView, when: () => !!opts().system_page },
   { id: "stats", label: "Statistics", build: buildStatsView, when: () => !!opts().stats_page },
+  { id: "about", label: "About", build: buildAboutView },
 ];
 
 /** The "Settings" tab: the complete configuration of the portal, organised in tabs. */
@@ -6003,6 +6004,77 @@ function jobSummary(content) {
   if (content.FailedInstancesCount) parts.push(t("{n} failed", { n: content.FailedInstancesCount }));
   if (content.Description) parts.push(content.Description);
   return parts.join(", ");
+}
+
+/**
+ * Settings > About: which program this is (version, build, installation), under which licence,
+ * the Orthanc servers it talks to, and the open-source software it is built from.
+ */
+function buildAboutView() {
+  const container = h("div", null, h("section", { class: "panel" }, h("div", { class: "loading" }, "Loading...")));
+  // Values from the server are shown as they are (never looked up as texts to translate).
+  const text = (value) => document.createTextNode(String(value));
+  const link = (url, label) => h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, label);
+  (async () => {
+    let a;
+    try { a = await api("GET", "/api/admin/about"); } catch (e) { container.replaceChildren(h("section", { class: "panel empty" }, e.message)); return; }
+    const row = (label, ...value) => (value[0] === null || value[0] === undefined || value[0] === "" ? null : [h("dt", null, label), h("dd", null, ...value)]);
+    const installs = { docker: "Docker", source: "Built from the source code", binary: "Program file of a release" };
+    const crates = (a.third_party && a.third_party.crates) || [];
+
+    // Version and installation.
+    const product = h("section", { class: "panel pad" }, h("h2", null, text(a.name)),
+      a.update ? h("p", { class: "notice" }, t("Version {version} is available: see General > New versions.", { version: String(a.update.version).replace(/^v/i, "") })) : null,
+      h("dl", { class: "share-details" },
+        row("Version", text(a.version), a.build === "debug" ? h("span", { class: "muted" }, " ", t("(debug build)")) : null),
+        row("Installation", installs[a.install] || text(a.install)),
+        row("System", text(`${a.os} ${a.arch}`)),
+        row("Program file", a.program ? h("span", { class: "mono" }, text(a.program)) : null),
+        row("Running since", a.started_at ? text(`${formatTimestamp(a.started_at)} (${formatDuration(Math.max(0, a.now - a.started_at))})`) : null),
+        row("Database", a.database ? h("span", null, h("span", { class: "mono" }, text(a.database.path)), text(` (${formatBytes(a.database.size)})`)) : null),
+        row("Project", link(a.repository, text(a.repository))),
+        row("Release notes", link(a.release_notes, t("Version {version}", { version: a.version })))));
+
+    // The Orthanc servers and their versions.
+    const servers = a.orthanc || [];
+    const orthanc = h("section", { class: "panel pad" }, h("h2", null, "Orthanc servers"),
+      h("div", { class: "table-wrap" }, h("table", { class: "data" },
+        h("thead", null, h("tr", null, h("th", null, "Server"), h("th", null, "Version"))),
+        h("tbody", null, servers.map((s) => h("tr", null,
+          h("td", null, text(s.label)),
+          h("td", null, s.reachable ? text(s.version || "?") : h("span", { class: "form-error" }, t("Not reachable: {error}", { error: s.error || "" })))))))));
+
+    // The portal's licence.
+    const licence = h("section", { class: "panel pad" }, h("h2", null, "Licence"),
+      h("p", null, h("b", null, text(a.license.name)), text(` (${a.license.spdx}). ${a.license.copyright}.`)),
+      h("p", { class: "muted" }, "Orthanc Portal is free software: it may be used, changed and shared under the terms below."),
+      h("details", null, h("summary", null, "Full text of the licence"), h("pre", { class: "raw-box" }, text(a.license.text))));
+
+    // The software it is built from.
+    const filter = h("input", { type: "search", placeholder: t("Filter by name or licence"), "aria-label": t("Filter by name or licence") });
+    const tbody = h("tbody");
+    const draw = () => {
+      const q = filter.value.trim().toLowerCase();
+      tbody.replaceChildren(...crates
+        .filter((c) => !q || c.name.toLowerCase().includes(q) || c.licence.toLowerCase().includes(q))
+        .map((c) => h("tr", null, h("td", { class: "mono" }, text(c.name)), h("td", null, text(c.version)), h("td", null, text(c.licence)))));
+    };
+    filter.addEventListener("input", draw);
+    draw();
+    const thirdParty = h("section", { class: "panel pad" }, h("h2", null, "Third-party software"),
+      h("p", null, t("The program is built with {n} open-source libraries (Rust crates), each under its own licence.", { n: crates.length })),
+      h("p", null, // The version in the address: after an upgrade the browser never shows an older copy.
+      h("a", { class: "btn small", href: "/api/admin/about/third-party-licenses?v=" + encodeURIComponent(a.version), target: "_blank", rel: "noopener" },
+        t("Open the notices and licence texts ({size})", { size: formatBytes(a.third_party.notices_size || 0) }))),
+      a.cd_viewer ? h("p", { class: "muted" }, t("{name}, put on patient CDs, is under {licence}; its notice is on each CD, in viewer/LICENSES.", { name: a.cd_viewer.name, licence: a.cd_viewer.licence })) : null,
+      h("details", null, h("summary", null, t("The {n} libraries and their licences", { n: crates.length })),
+        h("label", null, "Filter", filter),
+        h("div", { class: "table-wrap" }, h("table", { class: "data" },
+          h("thead", null, h("tr", null, h("th", null, "Library"), h("th", null, "Version"), h("th", null, "Licence"))), tbody))));
+
+    container.replaceChildren(product, orthanc, licence, thirdParty);
+  })();
+  return container;
 }
 
 function buildSystemView() {

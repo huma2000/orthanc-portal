@@ -41,7 +41,7 @@
 //! /api/account/*           my email, my password, my two-step sign-in (any signed-in person)
 //! /api/recent              my recently viewed studies     (permission: read)
 //! /api/export/cd           patient CD / USB export        (permission: download)
-//! /api/admin/*             users, audit, settings, branding, DICOM nodes, statistics, backups (admin)
+//! /api/admin/*             users, audit, settings, branding, DICOM nodes, statistics, backups, about (admin)
 //!
 //! -- internet listener (guests with an invitation) --
 //! /s/<token>               the invitation page (asks for the password)
@@ -53,6 +53,7 @@
 //! /branding/*, /api/public, /healthz   public
 //! ```
 
+pub mod about;
 pub mod account;
 pub mod admin;
 pub mod backup;
@@ -271,6 +272,9 @@ fn staff_router(state: AppState) -> Router {
         .route("/admin/jobs/{id}/{action}", post(system::job_action))
         // --- Configuration > Statistics and Backups ---
         .route("/admin/stats", get(stats::overview))
+        // --- Settings > About: version, licence, third-party software ---
+        .route("/admin/about", get(about::about))
+        .route("/admin/about/third-party-licenses", get(about::third_party_licenses))
         .route("/admin/backups", get(backup::list_backups).post(backup::backup_now))
         .route("/admin/backup/download", get(backup::download))
         // All JSON/API endpoints share the CSRF guard.
