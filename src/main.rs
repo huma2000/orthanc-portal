@@ -51,6 +51,7 @@
 //! | `state.rs`           | shared application state                               |
 //! | `routes/*`           | HTTP endpoints (see `routes/mod.rs` for the URL map)   |
 
+mod access;
 mod auth;
 mod branding;
 mod cdviewer;
@@ -63,6 +64,7 @@ mod mailer;
 mod models;
 mod orthanc;
 mod permissions;
+mod recycle;
 mod routes;
 mod server;
 mod servers;
@@ -187,6 +189,8 @@ async fn main() -> anyhow::Result<()> {
                 state.guest_throttle.purge_old();
                 routes::shares::delete_ended_copies(&state).await;
                 routes::backup::backup_if_due(&state).await;
+                // The recycle bin's expired copies, and the retention rule (once a day).
+                recycle::housekeeping(&state).await;
                 // The kept passwords of links that have expired are not needed any more (and none
                 // at all while keeping them is switched off: one written as it was switched off).
                 let all = !state.settings.get().share_keep_passwords;

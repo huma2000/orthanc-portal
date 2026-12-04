@@ -34,7 +34,7 @@ pub async fn note(
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Read)?;
     feature(state.settings.get().recently_viewed, "Recently viewed studies are switched off")?;
-    let (_, study) = state.orthancs.resolve(&user, &id)?;
+    let (_, study) = crate::access::resolve(&state, &user, &id, crate::access::Level::Study).await?;
     if !is_valid_dicom_uid(&req.uid) {
         return Err(AppError::BadRequest("Invalid StudyInstanceUID".into()));
     }
@@ -66,7 +66,7 @@ pub async fn list(State(state): State<AppState>, AuthUser(user): AuthUser) -> Ap
     let mut answered: Vec<String> = Vec::new();
     for (server, uids) in by_server {
         let Ok(orthanc) = state.orthancs.get(&user, &server) else { continue };
-        let body = json!({
+        let mut body = json!({
             "Level": "Study",
             // A backslash-separated list of UIDs is DICOM's "any of".
             "Query": { "StudyInstanceUID": uids.join("\\") },
@@ -74,9 +74,18 @@ pub async fn list(State(state): State<AppState>, AuthUser(user): AuthUser) -> Ap
             "RequestedTags": ["ModalitiesInStudy", "NumberOfStudyRelatedInstances", "NumberOfStudyRelatedSeries"],
             "Limit": uids.len() + 5,
         });
+        // An account limited to some labels: only the studies it may (still) see.
+        let mine = crate::access::restriction(&user);
+        if let Some(mine) = mine {
+            body["Labels"] = json!(mine);
+            body["LabelsConstraint"] = json!("Any");
+        }
         match orthanc.find(&body).await {
             Ok(list) => {
-                for study in list.iter().map(|s| StudySummary::from_orthanc(s).on_server(&server)) {
+                for mut study in list.iter().map(|s| StudySummary::from_orthanc(s).on_server(&server)) {
+                    if let Some(mine) = mine {
+                        study.labels.retain(|l| mine.contains(l));
+                    }
                     found.insert(study.id.clone(), study);
                 }
                 answered.push(server);

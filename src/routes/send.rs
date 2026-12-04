@@ -121,7 +121,7 @@ pub(crate) async fn start_send(
     let study_ref = ResourceRef::parse(id)?;
     // The study's own server sends it, to one of ITS destinations (`node` comes from its list).
     let orthanc = match person {
-        Some(user) => state.orthancs.of(user, &study_ref)?,
+        Some(user) => crate::access::of(state, user, &study_ref, crate::access::Level::Study).await?,
         None => state.orthancs.stored(&study_ref.server)?,
     };
     let id = study_ref.id.as_str();
@@ -144,7 +144,13 @@ pub(crate) async fn start_send(
     };
     // The transfer remembers the study as `key:id`: its job is followed on that server.
     let transfer_id = state.db.add_transfer(username, &study_ref.compound(), &label, &node.id, &job_id, "send")?;
-    state.db.audit(username, "send_study", &format!("{label} -> {} (job {job_id})", node.id));
+    state.db.audit_access(
+        username,
+        "send_study",
+        &format!("{label} -> {} (job {job_id})", node.id),
+        Some(&study.patient_id),
+        Some(&study.study_instance_uid),
+    );
     Ok((transfer_id, job_id))
 }
 
@@ -169,7 +175,7 @@ pub async fn send_study(
     Json(req): Json<SendRequest>,
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Send)?;
-    let (orthanc, study) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, study) = crate::access::resolve(&state, &user, &id, crate::access::Level::Study).await?;
     let node = find_destination(&state, &orthanc, &study.server, &req.target).await?;
     let (transfer_id, job_id) = start_send(&state, &user.username, Some(&user), &node, &study.compound()).await?;
     Ok(Json(json!({ "transfer_id": transfer_id, "job_id": job_id })))
@@ -197,7 +203,7 @@ pub async fn send_many(
     }
     // One server sends them all, to one of its destinations.
     let raw: Vec<&str> = req.studies.iter().map(String::as_str).collect();
-    let (orthanc, server, _) = state.orthancs.resolve_together(&user, &raw)?;
+    let (orthanc, server, _) = crate::access::resolve_together(&state, &user, &raw).await?;
     let node = find_destination(&state, &orthanc, &server, &req.target).await?;
     let (state, user, node) = (&state, &user, &node);
     let outcomes: Vec<(String, AppResult<(i64, String)>)> = stream::iter(req.studies.clone())

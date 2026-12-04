@@ -282,7 +282,13 @@ pub async fn download(
         Ok(upstream) => {
             let who = if study.patient_id.is_empty() { &study.patient_name } else { &study.patient_id };
             let file_name = format!("{}_{}.zip", sanitize_filename(who), sanitize_filename(&study.study_date));
-            state.db.audit(&format!("guest-{}", share.id), "share_download", &format!("{} ({file_name})", share.label));
+            state.db.audit_access(
+                &format!("guest-{}", share.id),
+                "share_download",
+                &format!("{} ({file_name})", share.label),
+                Some(&study.patient_id),
+                Some(&study.study_instance_uid),
+            );
             if share.notify_email.is_some() {
                 // `share` was read before this download was taken: one fewer is left now.
                 notify_creator(&state, &share, LinkEvent::Downloaded { left: (share.downloads_left() - 1).max(0) });

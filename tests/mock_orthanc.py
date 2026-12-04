@@ -51,6 +51,13 @@ def with_labels(study):
     return dict(study, Labels=sorted(LABELS.get(study["ID"], ())))
 
 
+def label_match(study, q):
+    """Does a study pass the "Labels" / "LabelsConstraint" of a find (All by default)?"""
+    if "Labels" not in q: return True
+    wanted, has = set(q["Labels"]), LABELS.get(study["ID"], set())
+    return {"All": wanted <= has, "Any": bool(wanted & has), "None": not (wanted & has)}[q.get("LabelsConstraint", "All")]
+
+
 def all_labels():
     return sorted(set().union(*LABELS.values())) if LABELS else []
 MODE = {"auth": os.environ.get("MOCK_AUTH", "basic"),   # see the docstring
@@ -414,6 +421,11 @@ def extra_get(h, p, query):
     if m: return h._send(b"SCANNER1", "text/plain")
     m = re.match(r"^/series/([^/]+)/instances$", p)
     if m and m.group(1) in all_series(): return h._json(instances_of(all_series()[m.group(1)]))
+    m = re.match(r"^/instances/([^/]+)/study$", p)
+    if m:
+        series = find_instance(m.group(1))
+        study = all_studies().get(series["ParentStudy"]) if series else None
+        return h._json(with_labels(study)) if study else h._json({"error": "nf"}, 404)
     m = re.match(r"^/instances/([^/]+)/(tags|preview|pdf|file)$", p)
     if m:
         series = find_instance(m.group(1))
@@ -710,14 +722,14 @@ class H(BaseHTTPRequestHandler):
                 return self._json(found[:q.get("Limit", 100)])
             if "StudyInstanceUID" in query:   # one study (or a list "a\\b"), as Orthanc matches UIDs
                 wanted = str(query["StudyInstanceUID"]).split("\\")
-                found = [with_labels(st) for st in all_studies().values() if st["MainDicomTags"]["StudyInstanceUID"] in wanted]
-                return self._json(found if q.get("Expand", True) else [st["ID"] for st in found])
-            found = [with_labels(STUDY)] * MODE["copies"]
+                found = [with_labels(st) for st in all_studies().values() if st["MainDicomTags"]["StudyInstanceUID"] in wanted and label_match(st, q)]
+                return self._json(found[:q.get("Limit", 1000)] if q.get("Expand", True) else [st["ID"] for st in found])
+            found = [with_labels(STUDY)] * MODE["copies"] if label_match(STUDY, q) else []
             return self._json(found[q.get("Since", 0):q.get("Since", 0) + q.get("Limit", 100)])
         if self.path == "/tools/count-resources":
             q = json.loads(body); log("count", q)
             studies = DEMO_STUDIES.values() if DEMO else [STUDY]
-            return self._json({"Count": sum(1 for s in studies if set(q.get("Labels", [])) <= LABELS.get(s["ID"], set()))})
+            return self._json({"Count": sum(1 for s in studies if label_match(s, q))})
         if DEMO and self.path == "/instances":
             if body[:4] == b"BAD!": return self._json({"error": "bad"}, 400)
             return self._json({"ID": "x", "Status": "Success", "ParentStudy": demo_upload()})

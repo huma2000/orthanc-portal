@@ -75,7 +75,7 @@ pub async fn cd_export(
     let raw: Vec<&str> = ids.iter().map(String::as_str).collect();
     // The audit log names the studies with their server (`key:id`).
     let named = raw.join(",");
-    let (orthanc, _, ids) = state.orthancs.resolve_together(&user, &raw)?;
+    let (orthanc, _, ids) = crate::access::resolve_together(&state, &user, &raw).await?;
     let slot = EXPORT_GATE.try_acquire().map_err(|_| {
         AppError::TooManyRequests("Two exports are being prepared already: try again in a minute".into())
     })?;
@@ -161,6 +161,16 @@ pub async fn cd_export(
         "export_cd",
         &format!("{} studies: {named} ({file_name}, viewer files: {viewer_files})", ids.len()),
     );
+    // Each study on its own line, with its patient (who took this patient's images on a CD).
+    for study in &studies {
+        state.db.audit_access(
+            &user.username,
+            "export_cd_study",
+            &format!("{} | {} | {}", study.patient_name.replace('^', " "), study.study_date, study.study_description),
+            Some(&study.patient_id),
+            Some(&study.study_instance_uid),
+        );
+    }
 
     // 3. Stream it, then delete it.
     temp_file_download(output, "application/zip", &file_name).await

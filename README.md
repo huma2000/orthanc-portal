@@ -49,6 +49,9 @@ the section in brackets has the details.
 * **Labels** on studies (urgent, teaching...), with counts, an allowed list, and any / all / without-labels
   filters *(switch)*.
 * "All the studies of this patient" from any study; **a link to any search** (bookmark it, send it).
+* **Quick dates** (today, yesterday, last 7 / 30 days) next to the date boxes, and **Export CSV** of every study a
+  search finds, for a spreadsheet *(switch)*.
+* **Notes on studies** for the staff, with who wrote them and their history *(switch)*.
 * **Preview thumbnails** of studies and series *(switch)*, cached in memory.
 * **Recently viewed**: each person's own list of the studies they opened last, on the home page *(switch)*.
 
@@ -117,7 +120,13 @@ the section in brackets has the details.
   account is disabled or its password changes.
 * Two separate listeners: the staff portal on the intranet, only invitation and upload links on the internet
   (Cloudflare traffic is refused on the staff port); guests are confined to their study by the server.
-* An **audit log** of every sensitive action, with a retention period.
+* An **audit log** of every sensitive action, with a retention period: **who viewed which patient's images**
+  (study window, viewers, downloads, sends, shares, CDs), searchable by patient, study, user, action, text and
+  dates, **exported as CSV**, and an *Access history* button on each study for administrators.
+* **Accounts limited to the studies of some labels** (a referring vet, a department), per account or per role:
+  the other studies do not exist for them.
+* A **recycle bin** for deleted studies and series (restored by an administrator), and an optional **retention
+  rule** (delete the studies older than N years, except those with a *keep* label) *(switch each)*.
 
 **Administration** (sections 4, 9c)
 
@@ -598,6 +607,27 @@ never read them. It is checked by the server on every request, like the permissi
   refused there with an explanation, and chooses one of its own servers. Share links keep working whoever made
   them: a link is tied to its server when it is made.
 
+### Accounts limited to the studies of some labels
+
+Like the servers, each account and each role can be limited to **the studies carrying at least one of some
+labels** (Orthanc's labels): *Studies this account can see: All studies / Only the studies with one of these
+labels* in the user form, *Only studies labelled* in each role. Typical use: a referring vet or a partner clinic
+sees only the studies labelled with its name, a department only its own. For such an account:
+
+* its searches only find those studies (a label filter is narrowed to its labels; *Without labels* finds
+  nothing), its counts only count them, its *Recently viewed* list only shows them;
+* every study, series and image named in a request is checked (opening, series, images, tags, PDF, downloads,
+  send, share, copy, labels, notes, thumbnails, delete / modify...): another study answers 404, like an ID that
+  does not exist. The viewers (OHIF, Weasis) only read its studies: each DICOMweb / WADO request must name an
+  allowed study, and the series and images named must belong to it; a patient's other studies are not listed;
+  the whole-slide viewer is not available;
+* the **Series** search is not offered (labels belong to studies), and it only sees, puts on and takes off its
+  own labels.
+
+Administrators always see every study. Checks are remembered for a minute per person and study; changing an
+account's labels, or a label on a study through the portal, takes effect at once (a label changed directly in
+Orthanc, within the minute).
+
 **Adding a permission** (e.g. `delete`): add a variant in `src/permissions.rs` (`ALL`, `as_str`,
 `description`), then call `user.require(Permission::Delete)?` in the new route and register that route in
 `staff_router` of `src/routes/mod.rs`.
@@ -622,6 +652,8 @@ never read them. It is checked by the server on every request, like the permissi
 * **Live search** (*Search while typing*, off by default): the results follow the boxes as they are filled in,
   after a short pause and once a minimum number of letters is typed (3 by default); dates, lists and buttons search
   at once.
+* **Quick dates**: *Today*, *Yesterday*, *Last 7 days*, *Last 30 days* and *Any date* fill the two study-date
+  boxes and search at once.
 * **Endless lists** (off by default): instead of Previous / Next, the next 25 results are loaded when you scroll
   to the end of the list (a *Load more* button does the same).
 * **All the studies of a patient**: the person icon on a study (or a series) opens the Search page with that
@@ -874,6 +906,10 @@ permission: hiding a button is only the visible part.
 | **NIfTI** | off | A series as one `.nii.gz` volume (needs Orthanc's neuro plugin) |
 | **Name of downloaded ZIPs** | `{patient_id}_{study_date}_{id}` | With `{patient_id}`, `{patient_name}`, `{study_date}`, `{description}`, `{accession}`, `{modality}`, `{id}` |
 | **Delete** | off | Studies, series and images, after a confirmation (`delete`) |
+| **Recycle bin** | 30 days | A deleted study or series is first saved as Orthanc's ZIP in the portal's data folder (`recycle/`, next to the database), then deleted; if the copy cannot be made, nothing is deleted. **Configuration > Recycle bin** lists them (patient, study, who, when, size) to **Restore** (the ZIP goes back to the same Orthanc server, with the same UIDs; the study gets its labels back) or **Delete for good**; after the number of days they are deleted for good. 0 = deleting is final. Single images are never kept. Mind the disk space: the copies take as much room as the studies |
+| **Retention** | off | Once a day, the studies older than *N years* (by their study date), on every server, are deleted through the recycle bin, except those with the label *keep* (configurable). *Configuration > Recycle bin* shows how many and which ones before you switch it on, and *Apply now* runs it at once; each study deleted is in the audit log (`retention_deleted`) |
+| **Notes on studies** | on | A *Notes* button on each study (with the number of notes): free text for the staff, with author and time. A change is a new version (the earlier one stays in the history), a deletion is marked (it stays in the history too); only the author or an administrator changes or deletes a note. Kept in the portal's database by StudyInstanceUID, checked like the study, written in the audit log with the patient |
+| **Export CSV** | on | *Export CSV* on the Studies search: every study the search finds (up to 5000; with several servers, the first ones), with patient, dates, description, modalities, counts, labels, notes and UID; cells that a spreadsheet would read as a formula are neutralised (`download`, audited as `search_exported`) |
 | **Modify** | off | Change patient / study / series tags (a fixed list, values checked), keeping the DICOM UIDs or not; **move** a study to another patient, a series to another study or to a new one (`edit`). Orthanc rewrites the files in a background job; the portal follows it and refreshes the lists |
 | **Anonymize** | off | A study or series, with a chosen (or generated) name and ID, keeping the original or not (`edit`) |
 | **Add a series** | off | PDF files (one report each, modality DOC) or PNG / JPEG pictures (one series, modality OT) added to a study through `/tools/create-dicom` (`edit`) |
@@ -1291,7 +1327,13 @@ removes it), and must be typed again when its address moves to another server.
 | `POST /api/shares/{id}/password` | share (creator) or admin | `{ password }` of an active invitation, if passwords are kept (409 otherwise); recorded in the audit log |
 | `GET /api/shares` | share | The caller's invitations (admins: everyone's) with status, downloads used, openings |
 | `POST /api/shares/{id}/revoke` | share (creator) or admin | Revoke an invitation at once |
-| `GET/POST /api/admin/users`, `PUT/DELETE /api/admin/users/{id}`, `GET /api/admin/audit` | admin | Users (with `role`; the list adds `effective_role` and `interface`) and audit log |
+| `GET/POST /api/admin/users`, `PUT/DELETE /api/admin/users/{id}` | admin | Users (with `role`, `servers` and `labels`: `null` = every study; the list adds `effective_role` and `interface`) |
+| `GET /api/admin/audit?user=&action=&patient=&study=&q=&from=YYYY-MM-DD&to=YYYY-MM-DD&limit=&before=` | admin | Audit log, newest first: `{ entries: [{ id, ts, username, action, detail, patient, study }], next_before, actions }` (`before` = `next_before` for the next page) |
+| `GET /api/admin/audit/export?<the same filters>` | admin | The same entries as CSV (recorded as `audit_exported`) |
+| `GET /api/admin/recycle`, `POST /api/admin/recycle/{id}/restore`, `DELETE /api/admin/recycle/{id}` | admin | The recycle bin `{ entries, total_size, days }`; restore one (`{ restored: "<study id>" }`), delete one for good |
+| `GET /api/admin/retention`, `POST /api/admin/retention/run` | admin | What the retention rule deletes (`{ enabled, years, before, keep_label, servers: [{ key, count, examples }] }`); apply it now (`{ deleted }`) |
+| `GET/POST /api/studies/{id}/notes` `{ "text", "replaces"? }`, `DELETE /api/studies/{id}/notes/{note}` | read | Notes on a study: `{ notes: [{ id, author, text, ts, replaces, replaced, deleted_by, deleted_at }], me, admin }` (every version, oldest first) |
+| `GET /api/studies/export.csv?<the parameters of /api/studies>` | download | The studies a search finds, as CSV (`X-Export-Complete: false` when cut at 5000) |
 | `PUT/DELETE /api/admin/branding/{logo\|favicon}` (raw file body) | admin | Upload / remove the logo or the website icon |
 | `GET/PUT /api/admin/settings` | admin | Read / save the settings (partial update; Orthanc password write-only) |
 | `POST /api/admin/orthanc/test` | admin | "Test connection" (saved or typed values) |

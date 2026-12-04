@@ -56,7 +56,7 @@ pub async fn download_study(
     Query(params): Query<DownloadParams>,
 ) -> AppResult<Response> {
     user.require(Permission::Download)?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Study).await?;
     let id = resource.id.clone();
 
     // Read the study (for a nice file name) while Orthanc already starts building the ZIP:
@@ -65,10 +65,17 @@ pub async fn download_study(
     let study_path = format!("/studies/{id}");
     let (study, upstream) =
         tokio::try_join!(orthanc.get_json(&study_path), orthanc.archive(ArchiveKind::Study, &id, dicomdir))?;
-    let study = StudySummary::from_orthanc(&study);
-    let file_name = crate::routes::files::study_file_name(&state.settings.get().download_name_template, &study, &id);
+    let summary = StudySummary::from_orthanc(&study);
+    let file_name = crate::routes::files::study_file_name(&state.settings.get().download_name_template, &summary, &id);
 
-    state.db.audit(&user.username, "download_study", &format!("{resource} ({file_name})"));
+    crate::access::record_study(
+        &state,
+        &user.username,
+        "download_study",
+        &study,
+        &format!("{resource} {file_name}"),
+        false,
+    );
     zip_response(upstream, &file_name)
 }
 
@@ -79,7 +86,7 @@ pub async fn download_series(
     Query(params): Query<DownloadParams>,
 ) -> AppResult<Response> {
     user.require(Permission::Download)?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Series).await?;
     let id = resource.id.clone();
 
     // As for a study: the details (file name) and the ZIP are requested at the same time.
@@ -95,6 +102,15 @@ pub async fn download_series(
         short_id(&id)
     );
 
-    state.db.audit(&user.username, "download_series", &format!("{resource} ({file_name})"));
+    let shown = format!("{resource} {file_name}");
+    crate::access::record(
+        &state,
+        &user.username,
+        "download_series",
+        &orthanc,
+        crate::access::Target::Series(id.clone()),
+        &shown,
+        false,
+    );
     zip_response(upstream, &file_name)
 }

@@ -86,6 +86,11 @@ pub async fn weasis_link(
     if !params.server.is_empty() {
         state.orthancs.note_route(&user, &params.study_uid, &params.server);
     }
+    // An account limited to some labels opens only the studies it may see.
+    if crate::access::restriction(&user).is_some() {
+        let orthanc = state.orthancs.for_study(&user, Some(&params.study_uid)).await?;
+        crate::access::check_uid(&user, &orthanc, &params.study_uid).await?;
+    }
 
     // URL of OUR /dicom-web proxy as seen from the user's computer (intranet
     // address or Cloudflare hostname, whichever the user is using right now).
@@ -107,7 +112,19 @@ pub async fn weasis_link(
     // The Weasis documentation asks to URL-encode the command that follows `weasis://`.
     let uri = format!("weasis://{}", utf8_percent_encode(&command, NON_ALPHANUMERIC));
 
-    state.db.audit(&user.username, "open_weasis", &params.study_uid);
+    // Who opened this patient's study (the server holding it says whose it is).
+    if let Ok(orthanc) = state.orthancs.for_study(&user, Some(&params.study_uid)).await {
+        let uid = params.study_uid.clone();
+        crate::access::record(
+            &state,
+            &user.username,
+            "open_weasis",
+            &orthanc,
+            crate::access::Target::Uid(uid.clone()),
+            &format!("study {uid}"),
+            false,
+        );
+    }
     Ok(Json(json!({
         "uri": uri,
         "dicomweb_url": dicomweb_url,
@@ -181,12 +198,20 @@ async fn forward(
     // gets what belongs to that invitation's study (checked below).
     // Which Orthanc answers: a guest's link is on one server (its studies' IDs say which);
     // staff, the server of the study the request names (see the module documentation).
-    let (orthanc, guest): (OrthancClient, Option<(i64, Vec<String>)>) = match audience {
+    // `who`: the name written in the audit log for the images seen.
+    // `confined`: a staff account limited to some labels (see `access.rs`), checked below.
+    type Asker = (OrthancClient, Option<(i64, Vec<String>)>, String, Option<crate::db::User>);
+    let (orthanc, guest, who, confined): Asker = match audience {
         Audience::Staff => {
             let user = authenticate_viewer(state, headers)?;
+            let restricted = crate::access::restriction(&user).is_some();
             // A search for studies that names none (OHIF's list of the patient's other studies):
-            // every server of the person is asked, and the answers are merged.
+            // every server of the person is asked, and the answers are merged. An account limited
+            // to some labels gets an empty list (Orthanc cannot filter it by label).
             if area == Area::DicomWeb && path == "studies" && study_uid_of(area, path, query.as_deref()).is_none() {
+                if restricted {
+                    return empty_study_list();
+                }
                 let usable = state.orthancs.usable(&user);
                 if usable.len() > 1 {
                     return merged_study_search(&usable, headers, query.as_deref()).await;
@@ -207,14 +232,20 @@ async fn forward(
                     state.orthancs.stored(crate::settings::MAIN_SERVER)?
                 }
             };
-            (client, None)
+            let who = user.username.clone();
+            (client, None, who, restricted.then_some(user))
         }
         Audience::Guest => {
             let share = authenticate_share(state, headers)?;
             // The server stored with the link (checked when the link was made).
             let (server, _) = state.orthancs.resolve_stored(&share.study_id)?;
-            (server, Some((share.id, share.study_uids())))
+            (server, Some((share.id, share.study_uids())), format!("guest-{}", share.id), None)
         }
+    };
+    // The study whose images are read (written to the audit log once the request is allowed).
+    let viewed = match area {
+        Area::DicomWeb | Area::Wado => study_uid_of(area, path, query.as_deref()),
+        _ => None,
     };
 
     // Where the request goes inside Orthanc.
@@ -264,9 +295,19 @@ async fn forward(
         }
     }
 
+    if let Some(user) = &confined {
+        confine(state, user, &orthanc, area, path, query.as_deref()).await?;
+    }
+
     if let Some(q) = query.filter(|q| !q.is_empty()) {
         upstream.push('?');
         upstream.push_str(&q);
+    }
+
+    // Who saw this patient's images (once in a while per study: a viewer asks for hundreds).
+    if let Some(uid) = viewed {
+        let shown = format!("study {uid}");
+        crate::access::record(state, &who, "view_images", &orthanc, crate::access::Target::Uid(uid), &shown, true);
     }
 
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
@@ -288,6 +329,63 @@ async fn forward(
     }
     builder
         .body(Body::from_stream(answer.bytes_stream()))
+        .map_err(|e| AppError::Internal(format!("cannot build proxy response: {e}")))
+}
+
+/// What a staff account limited to some labels may read through the viewer proxy: only what belongs
+/// to a study it may see. Every request must name its study (`studies/{uid}/...`, or the
+/// StudyInstanceUID of a search; the root `series/{uid}` and `instances/{uid}` paths are refused),
+/// the study must carry one of its labels, and the series or image named must belong to that study
+/// (checked like a guest's, see [`belongs_to_study`]). The viewers' own files are allowed; the
+/// whole-slide viewer, whose tiles name only a series, is not.
+async fn confine(
+    state: &AppState,
+    user: &crate::db::User,
+    orthanc: &OrthancClient,
+    area: Area,
+    path: &str,
+    query: Option<&str>,
+) -> AppResult<()> {
+    let hidden = || AppError::Denied("Your account only sees the studies of some labels.".into());
+    let (uids, member) = match area {
+        Area::Ohif => return Ok(()),
+        Area::App(root) => return if root == "/wsi" { Err(hidden()) } else { Ok(()) },
+        Area::DicomWeb => {
+            let segments: Vec<&str> = path.split('/').collect();
+            if segments.len() > 1 && segments[0] != "studies" {
+                return Err(hidden());
+            }
+            let mut uids: Vec<String> = segments.get(1).filter(|_| segments[0] == "studies").map(|u| u.to_string()).into_iter().collect();
+            uids.extend(query_values(query, "StudyInstanceUID"));
+            uids.extend(query_values(query, "0020000D"));
+            (uids, sharing::dicomweb_member(path).map_err(|_| hidden())?)
+        }
+        Area::Wado => {
+            let member = sharing::wado_member(query).ok_or_else(hidden)?;
+            (vec![member.study.clone()], Some(member))
+        }
+    };
+    if uids.is_empty() {
+        return Err(hidden());
+    }
+    for uid in &uids {
+        crate::access::check_uid(user, orthanc, uid).await.map_err(|_| hidden())?;
+    }
+    if let Some(member) = member {
+        // Remembered apart from the guests' checks: under the account's ID, made negative.
+        if !belongs_to_study(state, orthanc, -user.id, &member).await? {
+            return Err(hidden());
+        }
+    }
+    Ok(())
+}
+
+/// An empty DICOMweb study list.
+fn empty_study_list() -> AppResult<Response> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/dicom+json")
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from("[]"))
         .map_err(|e| AppError::Internal(format!("cannot build proxy response: {e}")))
 }
 

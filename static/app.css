@@ -887,3 +887,23 @@ html:root .chip-toggle.tinted[style][aria-pressed="true"] { background: var(--ch
 .label-color-row .color-setting input[type="color"] { width: 2.4rem; }
 .modbtn-row .color-setting { flex-wrap: nowrap; gap: 0.4rem; }
 .modbtn-row .color-setting input[type="color"] { width: 2.4rem; }
+
+/* Settings > Audit log: the filter boxes side by side, and values that filter when clicked. */
+.form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0.6rem 1rem; }
+.form-grid label { display: grid; gap: 0.25rem; }
+.link-button { background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-align: left; text-decoration: underline dotted; }
+.link-button:hover, .link-button:focus-visible { text-decoration: underline; }
+td.small { font-size: 0.85em; }
+
+/* Notes on a study: the badge on the button, the list and its history. */
+.btn.has-notes { position: relative; }
+.count-badge { position: absolute; top: -0.35rem; right: -0.35rem; min-width: 1.05rem; padding: 0 0.25rem; border-radius: 0.6rem; background: var(--accent); color: #fff; font-size: 0.7rem; line-height: 1.05rem; text-align: center; }
+.notes-dialog { width: min(40rem, 94vw); }
+.notes-dialog textarea { width: 100%; box-sizing: border-box; font: inherit; }
+.notes { display: grid; gap: 0.6rem; margin: 0.6rem 0; max-height: 50vh; overflow: auto; }
+.note { border-left: 3px solid var(--accent); padding: 0.2rem 0 0.2rem 0.6rem; }
+.note.old { border-left-color: currentColor; opacity: 0.7; }
+.note-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.2rem 0; }
+.note-history summary { cursor: pointer; margin: 0.4rem 0; }
+/* "Today", "Last 7 days"... of the search pages. */
+.quick-dates .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }

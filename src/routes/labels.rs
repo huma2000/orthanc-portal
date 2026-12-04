@@ -83,6 +83,16 @@ pub async fn list_labels(State(state): State<AppState>, AuthUser(user): AuthUser
             names.push(allowed.clone());
         }
     }
+    // An account limited to some labels is offered those only (the others name studies it
+    // cannot see).
+    if let Some(mine) = crate::access::restriction(&user) {
+        names.retain(|n| mine.contains(n));
+        for label in mine {
+            if !names.contains(label) {
+                names.push(label.clone());
+            }
+        }
+    }
     names.sort_by_key(|n| n.to_lowercase());
 
     let servers = &servers;
@@ -105,30 +115,45 @@ pub async fn list_labels(State(state): State<AppState>, AuthUser(user): AuthUser
         .buffered(8)
         .collect()
         .await;
+    let offered = match crate::access::restriction(&user) {
+        Some(mine) => mine.to_vec(),
+        None => settings.available_labels.clone(),
+    };
     Ok(Json(json!({
         "labels": labels,
-        "allowed": settings.available_labels,
+        "allowed": offered,
         "can_edit": can_edit_labels(&user),
+        "restricted": crate::access::restriction(&user).is_some(),
     })))
 }
 
 /// Checks the request and gives the client of the study's server and the study.
-fn check_target(state: &AppState, user: &User, id: &str, label: &str) -> AppResult<(OrthancClient, ResourceRef)> {
+async fn check_target(state: &AppState, user: &User, id: &str, label: &str) -> AppResult<(OrthancClient, ResourceRef)> {
     if !can_edit_labels(user) {
         return Err(AppError::Forbidden("labels"));
     }
-    let target = state.orthancs.resolve(user, id)?;
+    let target = crate::access::resolve(state, user, id, crate::access::Level::Study).await?;
     if !valid_label(label) {
         return Err(AppError::BadRequest(
             "A label can have 1 to 64 letters, digits, '-' or '_' (no spaces or accents)".into(),
         ));
     }
+    // An account limited to some labels changes only those (the others are not its to see).
+    if crate::access::restriction(user).is_some_and(|mine| !mine.iter().any(|l| l == label)) {
+        return Err(AppError::Denied(format!("Your account cannot change the label '{label}'")));
+    }
     Ok(target)
 }
 
-/// The labels of a study after a change.
-async fn labels_of(orthanc: &OrthancClient, id: &str) -> AppResult<Json<Value>> {
+/// The labels of a study after a change (only those this person may see). Who may see the study
+/// may have changed: the remembered checks are forgotten.
+async fn labels_of(orthanc: &OrthancClient, user: &User, id: &str) -> AppResult<Json<Value>> {
+    crate::access::forget_all();
     let labels = orthanc.get_json(&format!("/studies/{id}/labels")).await?;
+    let mut labels: Vec<String> = serde_json::from_value(labels).unwrap_or_default();
+    if let Some(mine) = crate::access::restriction(user) {
+        labels.retain(|l| mine.contains(l));
+    }
     Ok(Json(json!({ "labels": labels })))
 }
 
@@ -137,7 +162,7 @@ pub async fn add_label(
     AuthUser(user): AuthUser,
     Path((id, label)): Path<(String, String)>,
 ) -> AppResult<Json<Value>> {
-    let (orthanc, study) = check_target(&state, &user, &id, &label)?;
+    let (orthanc, study) = check_target(&state, &user, &id, &label).await?;
     labels_on(&state)?;
     let allowed = &state.settings.get().available_labels;
     if !allowed.is_empty() && !allowed.contains(&label) {
@@ -148,7 +173,7 @@ pub async fn add_label(
     }
     orthanc.put_empty(&format!("/studies/{}/labels/{label}", study.id)).await?;
     state.db.audit(&user.username, "label_added", &format!("{label} on study {study}"));
-    labels_of(&orthanc, &study.id).await
+    labels_of(&orthanc, &user, &study.id).await
 }
 
 pub async fn remove_label(
@@ -156,11 +181,11 @@ pub async fn remove_label(
     AuthUser(user): AuthUser,
     Path((id, label)): Path<(String, String)>,
 ) -> AppResult<Json<Value>> {
-    let (orthanc, study) = check_target(&state, &user, &id, &label)?;
+    let (orthanc, study) = check_target(&state, &user, &id, &label).await?;
     labels_on(&state)?;
     orthanc.delete(&format!("/studies/{}/labels/{label}", study.id)).await?;
     state.db.audit(&user.username, "label_removed", &format!("{label} from study {study}"));
-    labels_of(&orthanc, &study.id).await
+    labels_of(&orthanc, &user, &study.id).await
 }
 
 #[cfg(test)]

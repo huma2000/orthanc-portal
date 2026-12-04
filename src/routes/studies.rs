@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 /// Query-string parameters accepted by both search endpoints. Every field is optional.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SearchParams {
     /// Patient name. A plain word means "contains"; use `*`/`?` for explicit wildcards.
     pub patient_name: Option<String>,
@@ -518,10 +518,30 @@ enum LabelFilter {
     Some(Vec<String>, &'static str),
     /// Only the studies without any label: "none of the labels" of each server.
     Without,
+    /// No study can match (an account limited to some labels asked for others).
+    Nothing,
+}
+
+/// What the label fields of a search ask for, within the labels this person is limited to (see
+/// `access.rs`): no label asked = every allowed label; "any of" = those of them it may see; "all
+/// of" = at least one of them must be allowed; "without labels" = nothing.
+fn label_filter(state: &AppState, user: &crate::db::User, p: &SearchParams) -> AppResult<LabelFilter> {
+    let asked = asked_labels(state, p)?;
+    let Some(allowed) = crate::access::restriction(user) else { return Ok(asked) };
+    let may = |l: &String| allowed.contains(l);
+    Ok(match asked {
+        LabelFilter::None => LabelFilter::Some(allowed.to_vec(), "Any"),
+        LabelFilter::Some(wanted, "Any") => {
+            let kept: Vec<String> = wanted.into_iter().filter(may).collect();
+            if kept.is_empty() { LabelFilter::Nothing } else { LabelFilter::Some(kept, "Any") }
+        }
+        LabelFilter::Some(wanted, mode) if wanted.iter().any(may) => LabelFilter::Some(wanted, mode),
+        LabelFilter::Some(..) | LabelFilter::Without | LabelFilter::Nothing => LabelFilter::Nothing,
+    })
 }
 
 /// What the label fields of a search ask for.
-fn label_filter(state: &AppState, p: &SearchParams) -> AppResult<LabelFilter> {
+fn asked_labels(state: &AppState, p: &SearchParams) -> AppResult<LabelFilter> {
     if !state.settings.get().labels_enabled {
         return Ok(LabelFilter::None); // switched off: the label filters of old links are ignored
     }
@@ -556,7 +576,7 @@ fn label_filter(state: &AppState, p: &SearchParams) -> AppResult<LabelFilter> {
 /// Adds the label filter to one server's search.
 async fn with_labels(mut body: Value, filter: &LabelFilter, orthanc: &OrthancClient) -> AppResult<Value> {
     match filter {
-        LabelFilter::None => {}
+        LabelFilter::None | LabelFilter::Nothing => {}
         LabelFilter::Some(labels, constraint) => {
             body["Labels"] = json!(labels);
             body["LabelsConstraint"] = json!(constraint);
@@ -624,8 +644,12 @@ pub async fn search_studies(
     }
 
     let order = study_order(&p)?;
-    let labels = label_filter(&state, &p)?;
+    let labels = label_filter(&state, &user, &p)?;
     let servers = chosen_servers(&state, &user, &p.servers)?;
+    if matches!(labels, LabelFilter::Nothing) {
+        let searched = servers.iter().map(|(s, _)| s.key.clone()).collect();
+        return Ok(Json(Page { items: Vec::new(), has_more: false, offset, limit, servers: searched, unavailable: Vec::new() }));
+    }
     // One extra row tells whether another page exists.
     let (requested, since) = window(servers.len(), offset, limit)?;
     let mut body = json!({
@@ -652,17 +676,130 @@ pub async fn search_studies(
     let identity = |v: &Value| v["MainDicomTags"]["StudyInstanceUID"].as_str().unwrap_or_default().to_string();
     let (rows, has_more) = page_of(lists, requested, offset, limit, &comparator(Some(&order)), &identity);
 
-    let items = rows
+    let mut items: Vec<StudySummary> = rows
         .iter()
         .map(|row| {
             let mut study = StudySummary::from_orthanc(&row.value).on_server(&infos[row.server].key);
             study.servers = server_keys(row, &infos);
             study.copies = copies_of(row, &infos);
+            if let Some(allowed) = crate::access::restriction(&user) {
+                study.labels.retain(|l| allowed.contains(l)); // the others are not for this account
+            }
             study
         })
         .collect();
+    // A mark on the studies with notes (one query for the page).
+    if state.settings.get().study_notes {
+        let uids: Vec<String> = items.iter().map(|s| s.study_instance_uid.clone()).collect();
+        if let Ok(counts) = state.db.note_counts(&uids) {
+            for study in &mut items {
+                study.notes = counts.get(&study.study_instance_uid).copied();
+            }
+        }
+    }
     let searched = servers.iter().map(|(s, _)| s.key.clone()).collect();
     Ok(Json(Page { items, has_more, offset, limit, servers: searched, unavailable }))
+}
+
+/// Rows of a CSV export at most.
+const MAX_EXPORTED: usize = 5000;
+
+/// `GET /api/studies/export.csv?<the search>`: the studies a search finds (every page, up to
+/// [`MAX_EXPORTED`]), as a spreadsheet. Needs `download`; Settings > Features can switch it off.
+/// Recorded in the audit log with the search.
+pub async fn export_csv(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(p): Query<SearchParams>,
+) -> AppResult<axum::response::Response> {
+    user.require(Permission::Download)?;
+    crate::util::feature(state.settings.get().search_csv_export, "Exporting search results is switched off")?;
+    let mut rows: Vec<StudySummary> = Vec::new();
+    let mut offset = 0;
+    let mut complete = true;
+    loop {
+        let mut page_params = p.clone();
+        page_params.limit = Some(100);
+        page_params.offset = Some(offset);
+        let page = match search_studies(State(state.clone()), AuthUser(user.clone()), Query(page_params)).await {
+            Ok(Json(page)) => page,
+            // Several servers show the first results only: what was read is exported.
+            Err(AppError::BadRequest(_)) if offset > 0 => {
+                complete = false;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        offset += page.items.len();
+        let more = page.has_more && !page.items.is_empty();
+        rows.extend(page.items);
+        if !more {
+            break;
+        }
+        if rows.len() >= MAX_EXPORTED {
+            complete = false;
+            break;
+        }
+    }
+    rows.truncate(MAX_EXPORTED);
+    use crate::routes::admin::csv_cell;
+    let mut csv = String::from(
+        "Patient name,Patient ID,Birth date,Sex,Study date,Study time,Description,Accession number,Modalities,\
+         Series,Images,Referring physician,Institution,Labels,Notes,Server,Study UID\r\n",
+    );
+    for s in &rows {
+        let cells = [
+            s.patient_name.replace('^', " "),
+            s.patient_id.clone(),
+            s.patient_birth_date.clone(),
+            s.patient_sex.clone(),
+            s.study_date.clone(),
+            s.study_time.clone(),
+            s.study_description.clone(),
+            s.accession_number.clone(),
+            s.modalities.join(" "),
+            s.series_count.map(|n| n.to_string()).unwrap_or_default(),
+            s.instances_count.map(|n| n.to_string()).unwrap_or_default(),
+            s.referring_physician.replace('^', " "),
+            s.institution.clone(),
+            s.labels.join(" "),
+            s.notes.map(|n| n.to_string()).unwrap_or_default(),
+            s.server.clone(),
+            s.study_instance_uid.clone(),
+        ];
+        csv.push_str(&cells.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(","));
+        csv.push_str("\r\n");
+    }
+    let mut asked: Vec<String> = Vec::new();
+    for (name, value) in [
+        ("patient_name", &p.patient_name),
+        ("patient_id", &p.patient_id),
+        ("accession", &p.accession_number),
+        ("description", &p.description),
+        ("modality", &p.modality),
+        ("from", &p.date_from),
+        ("to", &p.date_to),
+        ("labels", &p.labels),
+    ] {
+        if let Some(v) = value.as_deref().filter(|v| !v.is_empty()) {
+            asked.push(format!("{name}={v}"));
+        }
+    }
+    let shown = if asked.is_empty() { "every study".to_string() } else { asked.join(" ") };
+    state.db.audit(
+        &user.username,
+        "search_exported",
+        &format!("{} studies{} ({shown})", rows.len(), if complete { "" } else { ", the first ones" }),
+    );
+    let name = format!("studies-{}.csv", crate::util::now_unix());
+    axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))
+        .header(axum::http::header::CACHE_CONTROL, "private, no-store")
+        .header("X-Export-Complete", if complete { "true" } else { "false" })
+        // A byte-order mark: Excel then reads the accents right.
+        .body(axum::body::Body::from(format!("\u{feff}{csv}")))
+        .map_err(|e| AppError::Internal(format!("cannot build the CSV answer: {e}")))
 }
 
 /// `GET /api/stats`: how many studies the PACS holds (header of the simplified view): in all and
@@ -671,8 +808,22 @@ pub async fn search_studies(
 pub async fn statistics(State(state): State<AppState>, AuthUser(user): AuthUser) -> AppResult<Json<Value>> {
     user.require(Permission::Read)?;
     let servers = state.orthancs.usable(&user);
+    // An account limited to some labels counts only the studies it may see.
+    let restricted = crate::access::restriction(&user).map(|allowed| {
+        json!({ "Level": "Study", "Query": {}, "Labels": allowed, "LabelsConstraint": "Any" })
+    });
+    let restricted = &restricted;
     let answers = futures_util::future::join_all(servers.iter().map(|(info, client)| async move {
-        let answer = tokio::time::timeout(SERVER_TIMEOUT, client.get_json("/statistics")).await;
+        let ask = async {
+            match restricted {
+                None => client.get_json("/statistics").await,
+                Some(body) => client
+                    .post_json("/tools/count-resources", body)
+                    .await
+                    .map(|v| json!({ "CountStudies": v["Count"] })),
+            }
+        };
+        let answer = tokio::time::timeout(SERVER_TIMEOUT, ask).await;
         let answer = answer.unwrap_or_else(|_| Err(AppError::Upstream("did not answer in time".into())));
         (info, answer)
     }))
@@ -702,7 +853,7 @@ pub async fn statistics(State(state): State<AppState>, AuthUser(user): AuthUser)
     }
     // With several servers, a study on more than one of them counts once in the total (the sum
     // when a server could not list its studies).
-    if per_server.len() > 1 && unavailable.is_empty() {
+    if per_server.len() > 1 && unavailable.is_empty() && restricted.is_none() {
         if let Some(distinct) = state.orthancs.distinct_studies(&servers).await {
             total = Some(distinct);
         }
@@ -750,7 +901,9 @@ pub async fn study_series(
 ) -> AppResult<Json<Vec<SeriesSummary>>> {
     user.require(Permission::Read)?;
     let study = ResourceRef::parse(&id)?;
-    let (_, rows) = series_of_study(&state.orthancs.of(&user, &study)?, &study.id).await?;
+    let (study_json, rows) = series_of_study(&crate::access::of(&state, &user, &study, crate::access::Level::Study).await?, &study.id).await?;
+    // Opening a study (its window, its series) is an access to the patient's data.
+    crate::access::record_study(&state, &user.username, "view_study", &study_json, &study.compound(), true);
     let mut series: Vec<SeriesSummary> =
         rows.iter().map(|s| SeriesSummary::from_orthanc(s).on_server(&study.server)).collect();
     // SeriesNumber is a string in DICOM: sort it as a number ("2" before "10").
@@ -760,12 +913,24 @@ pub async fn study_series(
 
 // ------------------------------------------------------------------- series
 
+/// The series search (and other lists across studies) is not offered to an account limited to
+/// some labels: labels belong to studies, and Orthanc cannot filter series by their study's labels.
+pub fn refuse_restricted(user: &crate::db::User) -> AppResult<()> {
+    if crate::access::restriction(user).is_some() {
+        return Err(AppError::Denied(
+            "Your account only sees the studies of some labels: search the studies instead".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn search_series(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Query(p): Query<SearchParams>,
 ) -> AppResult<Json<Page<SeriesSummary>>> {
     user.require(Permission::Read)?;
+    refuse_restricted(&user)?;
     let (limit, offset) = paging(&p);
 
     // At series level Orthanc also accepts patient- and study-level tags.

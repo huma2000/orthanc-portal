@@ -74,7 +74,7 @@ pub async fn copy_study(
     Json(req): Json<CopyRequest>,
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Send)?;
-    let (source, study) = state.orthancs.resolve(&user, &id)?;
+    let (source, study) = crate::access::resolve(&state, &user, &id, crate::access::Level::Study).await?;
     let target = state.orthancs.get(&user, &req.server)?;
     if req.server == study.server {
         return Err(AppError::BadRequest("The study is already on that server".into()));

@@ -57,6 +57,7 @@ pub mod about;
 pub mod account;
 pub mod admin;
 pub mod backup;
+pub mod bin;
 pub mod branding;
 pub mod copy;
 pub mod download;
@@ -66,6 +67,7 @@ pub mod guest;
 pub mod inbound;
 pub mod labels;
 pub mod manage;
+pub mod notes;
 pub mod recent;
 pub mod retrieve;
 pub mod send;
@@ -178,6 +180,9 @@ fn staff_router(state: AppState) -> Router {
         // --- consult ---
         .route("/studies", get(studies::search_studies))
         .route("/studies/{id}/series", get(studies::study_series))
+        .route("/studies/{id}/notes", get(notes::list).post(notes::add))
+        .route("/studies/{id}/notes/{note}", delete(notes::delete))
+        .route("/studies/export.csv", get(studies::export_csv))
         // --- images, tags, PDF reports, single files, NIfTI, several studies in one ZIP ---
         .route("/series/{id}/instances", get(files::series_instances))
         .route("/instances/{id}/tags", get(files::instance_tags))
@@ -248,6 +253,12 @@ fn staff_router(state: AppState) -> Router {
         .route("/admin/users", get(admin::list_users).post(admin::create_user))
         .route("/admin/users/{id}", put(admin::update_user).delete(admin::delete_user))
         .route("/admin/audit", get(admin::audit_log))
+        .route("/admin/audit/export", get(admin::audit_export))
+        .route("/admin/recycle", get(bin::list))
+        .route("/admin/recycle/{id}", delete(bin::purge))
+        .route("/admin/recycle/{id}/restore", post(bin::restore))
+        .route("/admin/retention", get(bin::retention))
+        .route("/admin/retention/run", post(bin::run_retention))
         // --- logo and website icon ---
         .route("/admin/branding/{kind}", put(branding::upload_image).delete(branding::delete_image))
         // --- configuration from the web interface ---

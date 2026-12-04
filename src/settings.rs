@@ -369,6 +369,10 @@ pub struct Role {
     /// of the role like its permissions.
     #[serde(default)]
     pub servers: Option<Vec<String>>,
+    /// The studies its users may see: `None` = all of them; otherwise only the studies carrying at
+    /// least one of these labels. Given to the users of the role like its permissions.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
 }
 
 /// Value of a switch missing from an older stored copy of the settings.
@@ -428,6 +432,7 @@ pub fn default_roles() -> Vec<Role> {
         label: label.into(),
         permissions: permissions.to_vec(),
         servers: None,
+        labels: None,
     };
     vec![
         role("viewer", "Viewer (search + view)", &[Permission::Read, Permission::Visualize]),
@@ -797,6 +802,23 @@ pub struct Settings {
     /// Delete studies, series and images (needs the `delete` permission).
     #[serde(default)]
     pub allow_delete: bool,
+    /// Days a deleted study or series stays in the recycle bin (Orthanc's ZIP of it, in the data
+    /// folder), from where an administrator can restore it. 0 = deleting is final.
+    #[serde(default = "default_recycle_bin_days")]
+    pub recycle_bin_days: u64,
+    /// Studies older than this many years (by their study date) are deleted automatically, through
+    /// the recycle bin. 0 = never (the default).
+    #[serde(default)]
+    pub retention_years: u64,
+    /// Studies with this label are never deleted by the retention rule (empty = none is spared).
+    #[serde(default = "default_retention_keep_label")]
+    pub retention_keep_label: String,
+    /// Notes of the staff on each study, with their history.
+    #[serde(default = "default_true")]
+    pub study_notes: bool,
+    /// "Export CSV" of the search results (the rows found, as a spreadsheet; `download`).
+    #[serde(default = "default_true")]
+    pub search_csv_export: bool,
     /// Change tags, move a study to another patient or a series to another study (`edit`).
     #[serde(default)]
     pub allow_modify: bool,
@@ -1031,6 +1053,30 @@ pub fn tidy_server_keys(keys: &mut Vec<String>) {
     *keys = seen;
 }
 
+fn default_recycle_bin_days() -> u64 {
+    30
+}
+
+fn default_retention_keep_label() -> String {
+    "keep".into()
+}
+
+/// The labels an account or role is limited to (`None` = every study): at least one, valid
+/// Orthanc label names, a reasonable number.
+pub fn validate_label_access(labels: &Option<Vec<String>>) -> Result<(), String> {
+    let Some(labels) = labels else { return Ok(()) };
+    if labels.is_empty() {
+        return Err("choose at least one label, or every study".into());
+    }
+    if labels.len() > 50 {
+        return Err("too many labels (at most 50)".into());
+    }
+    match labels.iter().find(|l| !crate::routes::labels::valid_label(l)) {
+        Some(bad) => Err(format!("'{bad}' is not a valid label (letters, digits, '-' and '_')")),
+        None => Ok(()),
+    }
+}
+
 /// `#rrggbb` (or empty = the built-in colour).
 fn valid_color(value: &str) -> bool {
     value.is_empty()
@@ -1148,6 +1194,11 @@ impl Settings {
             single_file_download: true,
             nifti_export: false,
             allow_delete: false,
+            recycle_bin_days: default_recycle_bin_days(),
+            retention_years: 0,
+            retention_keep_label: default_retention_keep_label(),
+            study_notes: true,
+            search_csv_export: true,
             allow_modify: false,
             allow_anonymize: false,
             allow_add_series: false,
@@ -1292,6 +1343,7 @@ impl Settings {
         self.portal_name = self.portal_name.trim().to_string();
         self.browser_title = self.browser_title.trim().to_string();
         self.login_notice = self.login_notice.trim().to_string();
+        self.retention_keep_label = self.retention_keep_label.trim().to_string();
         self.orthanc_url = self.orthanc_url.trim().trim_end_matches('/').to_string();
         self.orthanc_log_dir = self.orthanc_log_dir.trim().to_string();
         self.orthanc_username = self.orthanc_username.trim().to_string();
@@ -1412,6 +1464,9 @@ impl Settings {
             role.permissions.dedup();
             if let Some(servers) = &mut role.servers {
                 tidy_server_keys(servers);
+            }
+            if let Some(labels) = &mut role.labels {
+                tidy_server_keys(labels); // the same tidying: trimmed, once each
             }
         }
     }
@@ -1568,6 +1623,13 @@ impl Settings {
         range("Failed logins before lockout", self.login_max_failures as u64, 3, 20)?;
         range("Lockout duration (minutes)", self.login_lockout_minutes, 1, 1440)?;
         range("Audit log retention (days)", self.audit_retention_days, 0, 3650)?;
+        range("Recycle bin (days)", self.recycle_bin_days, 0, 3650)?;
+        range("Retention (years)", self.retention_years, 0, 100)?;
+        if !self.retention_keep_label.is_empty() && !crate::routes::labels::valid_label(&self.retention_keep_label) {
+            return Err(AppError::BadRequest(
+                "The label that keeps studies can have 1 to 64 letters, digits, '-' or '_'".into(),
+            ));
+        }
         range("Maximum upload size (MB)", self.max_upload_mb, 1, 102_400)?;
         range("Thumbnail cache (MB)", self.thumbnail_cache_mb, 0, 1024)?;
         range("Share link validity, default (hours)", self.share_default_hours, 1, 8760)?;
@@ -1636,6 +1698,8 @@ impl Settings {
             }
             PermissionSet::from_slice(&role.permissions).validate()?;
             self.validate_server_access(&role.servers)
+                .map_err(|e| AppError::BadRequest(format!("Role \"{}\": {e}", role.label)))?;
+            validate_label_access(&role.labels)
                 .map_err(|e| AppError::BadRequest(format!("Role \"{}\": {e}", role.label)))?;
         }
 

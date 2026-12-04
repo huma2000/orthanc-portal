@@ -230,6 +230,10 @@ async fn labelled_studies(state: &AppState, user: &crate::db::User, label: &str)
     if !crate::routes::labels::valid_label(label) {
         return Err(AppError::BadRequest("Invalid label".into()));
     }
+    // An account limited to some labels shares only the studies it may see.
+    if crate::access::restriction(user).is_some_and(|allowed| !allowed.iter().any(|l| l == label)) {
+        return Err(AppError::BadRequest(format!("No study has the label '{label}'")));
+    }
     let body = json!({
         "Level": "Study", "Query": {}, "Labels": [label], "LabelsConstraint": "All", "Expand": false,
         "OrderBy": [{ "Type": "DicomTag", "Key": "StudyDate", "Direction": "DESC" }],
@@ -405,7 +409,7 @@ pub async fn create_share(
 async fn create(state: AppState, user: crate::db::User, ids: Vec<String>, req: CreateShare) -> AppResult<Json<Value>> {
     // One link, one Orthanc server: from here on `ids` are that server's own IDs.
     let raw: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let (orthanc, server, mut ids) = state.orthancs.resolve_together(&user, &raw)?;
+    let (orthanc, server, mut ids) = crate::access::resolve_together(&state, &user, &raw).await?;
     let settings = state.settings.get();
     if settings.share_public_url.is_empty() {
         return Err(AppError::BadRequest(
@@ -436,6 +440,17 @@ async fn create(state: AppState, user: crate::db::User, ids: Vec<String>, req: C
         }
         feature(settings.share_patient, "Sharing every study of a patient is switched off")?;
         ids = patient_studies(&orthanc, &ids[0]).await?;
+        // Only the patient's studies this person may see (the first one was checked already).
+        if crate::access::restriction(&user).is_some() {
+            let mut allowed = Vec::with_capacity(ids.len());
+            for id in ids {
+                let study = ResourceRef { server: server.clone(), id: id.clone() };
+                if crate::access::check(&user, &orthanc, &study, crate::access::Level::Study).await.is_ok() {
+                    allowed.push(id);
+                }
+            }
+            ids = allowed;
+        }
         feature(ids.len() < 2 || settings.multi_study_shares, "Links for several studies are switched off")?;
     }
 

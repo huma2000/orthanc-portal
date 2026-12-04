@@ -54,9 +54,18 @@ pub async fn series_instances(
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Read)?;
     browser_on(&state)?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Series).await?;
     let id = resource.id.clone();
     let list = orthanc.get_json(&format!("/series/{id}/instances?requested-tags=SOPClassUID")).await?;
+    crate::access::record(
+        &state,
+        &user.username,
+        "view_images",
+        &orthanc,
+        crate::access::Target::Series(id.clone()),
+        &resource.compound(),
+        true,
+    );
     let mut items: Vec<Value> = list
         .as_array()
         .map(|items| {
@@ -89,9 +98,19 @@ pub async fn instance_tags(
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Read)?;
     browser_on(&state)?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Instance).await?;
     let id = resource.id.clone();
-    Ok(Json(orthanc.get_json(&format!("/instances/{id}/tags?ignore-length=0")).await?))
+    let tags = orthanc.get_json(&format!("/instances/{id}/tags?ignore-length=0")).await?;
+    crate::access::record(
+        &state,
+        &user.username,
+        "view_tags",
+        &orthanc,
+        crate::access::Target::Instance(id.clone()),
+        &resource.compound(),
+        true,
+    );
+    Ok(Json(tags))
 }
 
 #[derive(Deserialize)]
@@ -108,12 +127,21 @@ pub async fn instance_preview(
 ) -> AppResult<Response> {
     user.require(Permission::Visualize)?;
     browser_on(&state)?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Instance).await?;
     let id = resource.id.clone();
     let width = q.width.unwrap_or(1024).clamp(64, 2048);
     let Some((bytes, content_type)) = orthanc.rendered_image(&id, width).await? else {
         return Err(AppError::BadRequest("This image cannot be shown as a picture".into()));
     };
+    crate::access::record(
+        &state,
+        &user.username,
+        "view_images",
+        &orthanc,
+        crate::access::Target::Instance(id.clone()),
+        &resource.compound(),
+        true,
+    );
     Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "private, no-store")
@@ -129,10 +157,18 @@ pub async fn instance_pdf(
 ) -> AppResult<Response> {
     user.require(Permission::Visualize)?;
     browser_on(&state)?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Instance).await?;
     let id = resource.id.clone();
     let upstream = orthanc.get_stream(&format!("/instances/{id}/pdf")).await?;
-    state.db.audit(&user.username, "open_pdf", &resource.to_string());
+    crate::access::record(
+        &state,
+        &user.username,
+        "open_pdf",
+        &orthanc,
+        crate::access::Target::Instance(id.clone()),
+        &resource.compound(),
+        false,
+    );
     file_response(upstream, "application/pdf", "inline; filename=\"report.pdf\"")
 }
 
@@ -144,11 +180,19 @@ pub async fn instance_download(
 ) -> AppResult<Response> {
     user.require(Permission::Download)?;
     feature(state.settings.get().single_file_download, "Downloading single files is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Instance).await?;
     let id = resource.id.clone();
     let upstream = orthanc.get_stream(&format!("/instances/{id}/file")).await?;
     let name = format!("{}.dcm", id.chars().take(17).collect::<String>());
-    state.db.audit(&user.username, "download_instance", &resource.to_string());
+    crate::access::record(
+        &state,
+        &user.username,
+        "download_instance",
+        &orthanc,
+        crate::access::Target::Instance(id.clone()),
+        &resource.compound(),
+        false,
+    );
     file_response(upstream, "application/dicom", &format!("attachment; filename=\"{name}\""))
 }
 
@@ -160,11 +204,19 @@ pub async fn series_nifti(
 ) -> AppResult<Response> {
     user.require(Permission::Download)?;
     feature(state.settings.get().nifti_export, "The NIfTI export is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Series).await?;
     let id = resource.id.clone();
     let upstream = orthanc.get_stream(&format!("/series/{id}/nifti?compress")).await?;
     let name = format!("series_{}.nii.gz", id.chars().take(8).collect::<String>());
-    state.db.audit(&user.username, "download_nifti", &resource.to_string());
+    crate::access::record(
+        &state,
+        &user.username,
+        "download_nifti",
+        &orthanc,
+        crate::access::Target::Series(id.clone()),
+        &resource.compound(),
+        false,
+    );
     file_response(upstream, "application/gzip", &format!("attachment; filename=\"{name}\""))
 }
 
@@ -187,11 +239,24 @@ pub async fn download_many(
     if ids.is_empty() || ids.len() > 100 {
         return Err(AppError::BadRequest("Choose 1 to 100 studies".into()));
     }
-    let (orthanc, _, orthanc_ids) = state.orthancs.resolve_together(&user, &ids)?;
+    let (orthanc, server, orthanc_ids) = crate::access::resolve_together(&state, &user, &ids).await?;
     let tool = if q.dicomdir.unwrap_or(false) { "/tools/create-media" } else { "/tools/create-archive" };
     let upstream = orthanc.post_stream(tool, &json!({ "Resources": orthanc_ids, "Synchronous": true })).await?;
     let file_name = format!("{}_studies.zip", ids.len());
     state.db.audit(&user.username, "download_studies", &format!("{} studies: {}", ids.len(), ids.join(",")));
+    // And each study on its own line, with its patient (who downloaded this patient's images).
+    for id in &orthanc_ids {
+        let shown = crate::servers::compound(&server, id);
+        crate::access::record(
+            &state,
+            &user.username,
+            "download_study",
+            &orthanc,
+            crate::access::Target::Study(id.clone()),
+            &shown,
+            false,
+        );
+    }
     zip_response(upstream, &file_name)
 }
 

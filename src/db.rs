@@ -22,6 +22,7 @@ use crate::permissions::{Permission, PermissionSet};
 use crate::util::now_unix;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// One portal account.
@@ -56,6 +57,9 @@ pub struct User {
     /// The Orthanc servers this account may use, by key: `None` = all of them. Administrators
     /// always reach every server (they could give themselves access anyway).
     pub servers: Option<Vec<String>>,
+    /// The studies this account may see: `None` = all of them; otherwise only those carrying at
+    /// least one of these labels (see `access.rs`). Administrators always see every study.
+    pub labels: Option<Vec<String>>,
 }
 
 impl User {
@@ -326,6 +330,62 @@ pub struct AuditEntry {
     pub username: String,
     pub action: String,
     pub detail: String,
+    /// The PatientID of the patient whose images were concerned (views, downloads...), if any.
+    pub patient: Option<String>,
+    /// The StudyInstanceUID of the study concerned, if any.
+    pub study: Option<String>,
+}
+
+/// What the audit log is searched for (every field optional; all given ones must match).
+#[derive(Debug, Default)]
+pub struct AuditFilter {
+    /// Exact user name (case ignored).
+    pub user: Option<String>,
+    pub action: Option<String>,
+    /// Exact PatientID.
+    pub patient: Option<String>,
+    /// Exact StudyInstanceUID.
+    pub study: Option<String>,
+    /// Text contained in the details (case ignored).
+    pub text: Option<String>,
+    /// Time range, unix seconds (`from` included, `to` excluded).
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    /// Entries older than this one (paging: the `id` of the last entry of the previous page).
+    pub before: Option<i64>,
+}
+
+impl AuditFilter {
+    /// The WHERE clause and its parameters. Only the filters given go in the SQL, so SQLite can
+    /// use the index of the one that narrows most (patient, study, user, action).
+    fn sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value as V;
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut values: Vec<V> = Vec::new();
+        let mut text = |clause: &'static str, value: &Option<String>| {
+            if let Some(v) = value.as_ref().filter(|v| !v.is_empty()) {
+                clauses.push(clause);
+                values.push(V::Text(v.clone()));
+            }
+        };
+        text("username = ? COLLATE NOCASE", &self.user);
+        text("action = ?", &self.action);
+        text("patient = ?", &self.patient);
+        text("study = ?", &self.study);
+        if let Some(t) = self.text.as_ref().filter(|t| !t.is_empty()) {
+            clauses.push("detail LIKE ? ESCAPE '\\'");
+            let escaped = t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            values.push(V::Text(format!("%{escaped}%")));
+        }
+        for (clause, value) in [("ts >= ?", self.from), ("ts < ?", self.to), ("id < ?", self.before)] {
+            if let Some(v) = value {
+                clauses.push(clause);
+                values.push(V::Integer(v));
+            }
+        }
+        let sql = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+        (sql, values)
+    }
 }
 
 /// A "send study to a remote DICOM node" request started from the portal.
@@ -358,6 +418,53 @@ pub struct Transfer {
     pub direction: String,
 }
 
+/// What a role edited in Settings gives one of its users:
+/// `(user id, role, permissions, servers, labels)`.
+pub type RoleChange<'a> = (i64, &'a str, &'a PermissionSet, &'a Option<Vec<String>>, &'a Option<Vec<String>>);
+
+/// The columns of a [`BinEntry`], in its order.
+const BIN_COLUMNS: &str = "id, server, level, orthanc_id, study_uid, patient_id, patient_name, study_date, description, \
+                           labels, file, size, deleted_by, deleted_at, reason";
+
+/// A study or series in the recycle bin.
+#[derive(Debug, Clone, Serialize)]
+pub struct BinEntry {
+    pub id: i64,
+    pub server: String,
+    /// "study" or "series".
+    pub level: String,
+    pub orthanc_id: String,
+    pub study_uid: String,
+    pub patient_id: String,
+    pub patient_name: String,
+    pub study_date: String,
+    pub description: String,
+    pub labels: Vec<String>,
+    /// The ZIP file's name in the bin folder.
+    #[serde(skip)]
+    pub file: String,
+    pub size: i64,
+    pub deleted_by: String,
+    pub deleted_at: i64,
+    /// "deleted" (by a person) or "retention" (an expired study).
+    pub reason: String,
+}
+
+/// A note on a study (see the `study_notes` table).
+#[derive(Debug, Clone, Serialize)]
+pub struct StudyNote {
+    pub id: i64,
+    pub author: String,
+    pub text: String,
+    pub ts: i64,
+    /// The note this one changed (an earlier version).
+    pub replaces: Option<i64>,
+    /// A later version exists.
+    pub replaced: bool,
+    pub deleted_by: Option<String>,
+    pub deleted_at: Option<i64>,
+}
+
 /// One stored branding image: `(kind, content type, bytes, updated_at)`.
 pub type BrandingRow = (String, String, Vec<u8>, i64);
 
@@ -381,7 +488,7 @@ macro_rules! user_columns {
     () => {
         "id, username, password_hash, permissions, active, created_at, last_login, role, email, totp_enabled, \
          totp_secret, totp_pending, \
-         CASE WHEN json_valid(recovery_codes) THEN json_array_length(recovery_codes) ELSE 0 END, servers"
+         CASE WHEN json_valid(recovery_codes) THEN json_array_length(recovery_codes) ELSE 0 END, servers, labels"
     };
 }
 
@@ -402,6 +509,7 @@ fn row_to_user(row: &Row) -> rusqlite::Result<User> {
         totp_pending: row.get(11)?,
         recovery_codes_left: row.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as usize,
         servers: server_list(row.get(13)?),
+        labels: server_list(row.get(14)?),
     })
 }
 
@@ -569,7 +677,44 @@ impl Db {
                  ts       INTEGER NOT NULL,
                  PRIMARY KEY (rule, study_id)
              );
-             CREATE INDEX IF NOT EXISTS rule_notices_ts ON rule_notices (ts);",
+             CREATE INDEX IF NOT EXISTS rule_notices_ts ON rule_notices (ts);
+
+             -- The recycle bin: deleted studies and series, kept as Orthanc's ZIP archive in the
+             -- data folder (`recycle/`) until restored or past the number of days of the settings.
+             CREATE TABLE IF NOT EXISTS recycle_bin (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 server       TEXT    NOT NULL,
+                 level        TEXT    NOT NULL,
+                 orthanc_id   TEXT    NOT NULL,
+                 study_uid    TEXT    NOT NULL DEFAULT '',
+                 patient_id   TEXT    NOT NULL DEFAULT '',
+                 patient_name TEXT    NOT NULL DEFAULT '',
+                 study_date   TEXT    NOT NULL DEFAULT '',
+                 description  TEXT    NOT NULL DEFAULT '',
+                 labels       TEXT    NOT NULL DEFAULT '[]',
+                 file         TEXT    NOT NULL,
+                 size         INTEGER NOT NULL DEFAULT 0,
+                 deleted_by   TEXT    NOT NULL,
+                 deleted_at   INTEGER NOT NULL,
+                 reason       TEXT    NOT NULL DEFAULT 'deleted'
+             );
+             CREATE INDEX IF NOT EXISTS recycle_bin_deleted_at ON recycle_bin (deleted_at);
+
+             -- Notes of the staff on a study (by StudyInstanceUID: they follow the study from one
+             -- server to another and back from the recycle bin). Never rewritten: a change is a new
+             -- note that `replaces` the old one, which stays as history; a deleted note is marked.
+             CREATE TABLE IF NOT EXISTS study_notes (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 study_uid  TEXT    NOT NULL,
+                 author     TEXT    NOT NULL,
+                 text       TEXT    NOT NULL,
+                 ts         INTEGER NOT NULL,
+                 replaces   INTEGER,
+                 replaced   INTEGER NOT NULL DEFAULT 0,
+                 deleted_by TEXT,
+                 deleted_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS study_notes_uid ON study_notes (study_uid, id);",
         )?;
         add_missing_columns(
             &conn,
@@ -583,6 +728,8 @@ impl Db {
                 ("recovery_codes", "TEXT"),
                 // The Orthanc servers the account may use (NULL = all).
                 ("servers", "TEXT"),
+                // The labels of the studies the account may see (NULL = every study).
+                ("labels", "TEXT"),
             ],
         )?;
         // The Orthanc server an upload link sends into (links made before several servers: the default).
@@ -631,6 +778,14 @@ impl Db {
         // Transfers tab of a person who is not an administrator (refreshed every few seconds while
         // a job runs) by user name. Without these, both read the whole table, which keeps
         // growing when the audit retention is 0 (keep everything, the default).
+        // The audit log says whose images each access concerned (the patient's ID and the study's
+        // UID), indexed: "who saw this patient's images" is one search. And by user name.
+        add_missing_columns(&conn, "audit_log", &[("patient", "TEXT"), ("study", "TEXT")])?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_audit_patient ON audit_log (patient, id) WHERE patient IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_audit_study ON audit_log (study, id) WHERE study IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log (username COLLATE NOCASE, id);",
+        )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_transfers_ts ON transfers (ts);
              CREATE INDEX IF NOT EXISTS idx_transfers_user ON transfers (username COLLATE NOCASE, id);",
@@ -797,17 +952,23 @@ impl Db {
         Ok(())
     }
 
-    /// Gives several accounts new permissions, servers and role (a role edited in Settings), all or none.
-    pub fn set_users_role_permissions(
-        &self,
-        changes: &[(i64, &str, &PermissionSet, &Option<Vec<String>>)],
-    ) -> Result<(), AppError> {
+    /// The labels of the studies an account may see (`None` = every study).
+    pub fn set_user_labels(&self, id: i64, labels: &Option<Vec<String>>) -> Result<(), AppError> {
+        let conn = self.lock();
+        conn.prepare_cached("UPDATE users SET labels = ?1 WHERE id = ?2")?
+            .execute(params![stored_server_list(labels), id])?;
+        Ok(())
+    }
+
+    /// Gives several accounts new permissions, servers, labels and role (a role edited in
+    /// Settings), all or none.
+    pub fn set_users_role_permissions(&self, changes: &[RoleChange]) -> Result<(), AppError> {
         let conn = self.lock();
         let tx = conn.unchecked_transaction()?;
-        for (id, role, permissions, servers) in changes {
+        for (id, role, permissions, servers, labels) in changes {
             tx.execute(
-                "UPDATE users SET permissions = ?1, role = ?2, servers = ?3 WHERE id = ?4",
-                params![permissions.to_db_string(), role, stored_server_list(servers), id],
+                "UPDATE users SET permissions = ?1, role = ?2, servers = ?3, labels = ?4 WHERE id = ?5",
+                params![permissions.to_db_string(), role, stored_server_list(servers), stored_server_list(labels), id],
             )?;
         }
         tx.commit()?;
@@ -946,27 +1107,65 @@ impl Db {
     /// Appends an entry to the audit trail. Failures are logged, never propagated:
     /// a broken audit table must not block clinical work.
     pub fn audit(&self, username: &str, action: &str, detail: &str) {
+        self.audit_access(username, action, detail, None, None);
+    }
+
+    /// An entry about a patient's images: their PatientID and the StudyInstanceUID are kept in
+    /// their own columns (searched by Settings > Audit log: who accessed this patient, this study).
+    pub fn audit_access(&self, username: &str, action: &str, detail: &str, patient: Option<&str>, study: Option<&str>) {
         let (username, action, detail) =
             (clean_for_audit(username, 64), clean_for_audit(action, 40), clean_for_audit(detail, 500));
+        let patient = patient.filter(|p| !p.is_empty()).map(|p| clean_for_audit(p, 64));
+        let study = study.filter(|s| !s.is_empty()).map(|s| clean_for_audit(s, 64));
         let conn = self.lock();
         let written = conn
-            .prepare_cached("INSERT INTO audit_log (ts, username, action, detail) VALUES (?1, ?2, ?3, ?4)")
-            .and_then(|mut insert| insert.execute(params![now_unix(), username, action, detail]));
+            .prepare_cached(
+                "INSERT INTO audit_log (ts, username, action, detail, patient, study) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .and_then(|mut insert| insert.execute(params![now_unix(), username, action, detail, patient, study]));
         if let Err(e) = written {
             tracing::warn!("could not write audit log entry: {e}");
         }
     }
 
     /// The most recent audit entries, newest first.
+    #[cfg(test)]
     pub fn recent_audit(&self, limit: i64) -> Result<Vec<AuditEntry>, AppError> {
+        self.search_audit(&AuditFilter::default(), limit)
+    }
+
+    /// The entries matching `filter`, newest first, at most `limit` (the next page: `before` = the
+    /// `id` of the last one).
+    pub fn search_audit(&self, filter: &AuditFilter, limit: i64) -> Result<Vec<AuditEntry>, AppError> {
+        let (clause, mut values) = filter.sql();
+        values.push(rusqlite::types::Value::Integer(limit));
+        let sql = format!(
+            "SELECT id, ts, username, action, detail, patient, study FROM audit_log {clause} ORDER BY id DESC LIMIT ?"
+        );
         let conn = self.lock();
-        let mut stmt =
-            conn.prepare_cached("SELECT id, ts, username, action, detail FROM audit_log ORDER BY id DESC LIMIT ?1")?;
-        let rows = stmt.query_map(params![limit], |r| {
-            Ok(AuditEntry { id: r.get(0)?, ts: r.get(1)?, username: r.get(2)?, action: r.get(3)?, detail: r.get(4)? })
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                username: r.get(2)?,
+                action: r.get(3)?,
+                detail: r.get(4)?,
+                patient: r.get(5)?,
+                study: r.get(6)?,
+            })
         })?;
         let entries = rows.collect::<Result<Vec<_>, _>>()?;
         Ok(entries)
+    }
+
+    /// The actions found in the audit log (for the filter of the Audit log page).
+    pub fn audit_actions(&self) -> Result<Vec<String>, AppError> {
+        let conn = self.lock();
+        // Answered from the (action, ts) index, without reading the table.
+        let mut stmt = conn.prepare_cached("SELECT DISTINCT action FROM audit_log ORDER BY action")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     // ------------------------------------------------------------- transfers
@@ -1682,6 +1881,187 @@ impl Db {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ recycle bin
+
+    pub fn add_to_bin(&self, e: &BinEntry) -> Result<i64, AppError> {
+        let conn = self.lock();
+        conn.prepare_cached(
+            "INSERT INTO recycle_bin (server, level, orthanc_id, study_uid, patient_id, patient_name, study_date,
+                                      description, labels, file, size, deleted_by, deleted_at, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?
+        .execute(params![
+            e.server,
+            e.level,
+            e.orthanc_id,
+            e.study_uid,
+            e.patient_id,
+            e.patient_name,
+            e.study_date,
+            e.description,
+            serde_json::to_string(&e.labels).unwrap_or_else(|_| "[]".into()),
+            e.file,
+            e.size,
+            e.deleted_by,
+            e.deleted_at,
+            e.reason
+        ])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn bin_row(row: &Row) -> rusqlite::Result<BinEntry> {
+        let labels: String = row.get(9)?;
+        Ok(BinEntry {
+            id: row.get(0)?,
+            server: row.get(1)?,
+            level: row.get(2)?,
+            orthanc_id: row.get(3)?,
+            study_uid: row.get(4)?,
+            patient_id: row.get(5)?,
+            patient_name: row.get(6)?,
+            study_date: row.get(7)?,
+            description: row.get(8)?,
+            labels: serde_json::from_str(&labels).unwrap_or_default(),
+            file: row.get(10)?,
+            size: row.get(11)?,
+            deleted_by: row.get(12)?,
+            deleted_at: row.get(13)?,
+            reason: row.get(14)?,
+        })
+    }
+
+    /// The bin, newest first.
+    pub fn bin_entries(&self) -> Result<Vec<BinEntry>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(&format!("SELECT {BIN_COLUMNS} FROM recycle_bin ORDER BY id DESC"))?;
+        let rows = stmt.query_map([], Self::bin_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn bin_entry(&self, id: i64) -> Result<Option<BinEntry>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(&format!("SELECT {BIN_COLUMNS} FROM recycle_bin WHERE id = ?1"))?;
+        Ok(stmt.query_row(params![id], Self::bin_row).optional()?)
+    }
+
+    /// The entries deleted before `cutoff` (to be emptied).
+    pub fn bin_expired(&self, cutoff: i64) -> Result<Vec<BinEntry>, AppError> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare_cached(&format!("SELECT {BIN_COLUMNS} FROM recycle_bin WHERE deleted_at < ?1 LIMIT 500"))?;
+        let rows = stmt.query_map(params![cutoff], Self::bin_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn remove_from_bin(&self, id: i64) -> Result<(), AppError> {
+        let conn = self.lock();
+        conn.prepare_cached("DELETE FROM recycle_bin WHERE id = ?1")?.execute(params![id])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ study notes
+
+    /// The notes of a study, oldest first (every version: the interface shows the current ones and
+    /// the history).
+    pub fn study_notes(&self, study_uid: &str) -> Result<Vec<StudyNote>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, author, text, ts, replaces, replaced, deleted_by, deleted_at
+             FROM study_notes WHERE study_uid = ?1 ORDER BY id LIMIT 1000",
+        )?;
+        let rows = stmt.query_map(params![study_uid], |r| {
+            Ok(StudyNote {
+                id: r.get(0)?,
+                author: r.get(1)?,
+                text: r.get(2)?,
+                ts: r.get(3)?,
+                replaces: r.get(4)?,
+                replaced: r.get::<_, i64>(5)? != 0,
+                deleted_by: r.get(6)?,
+                deleted_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// How many current notes each of these studies has (search results show a mark).
+    pub fn note_counts(&self, study_uids: &[String]) -> Result<HashMap<String, i64>, AppError> {
+        let mut counts = HashMap::new();
+        if study_uids.is_empty() {
+            return Ok(counts);
+        }
+        let conn = self.lock();
+        for chunk in study_uids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT study_uid, COUNT(*) FROM study_notes
+                 WHERE replaced = 0 AND deleted_at IS NULL AND study_uid IN ({marks}) GROUP BY study_uid"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for row in rows {
+                let (uid, n): (String, i64) = row?;
+                counts.insert(uid, n);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Writes a note (or a new version of note `replaces`, which must be a current note of the same
+    /// study). Gives its id.
+    pub fn add_study_note(
+        &self,
+        study_uid: &str,
+        author: &str,
+        text: &str,
+        replaces: Option<i64>,
+        now: i64,
+    ) -> Result<i64, AppError> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        if let Some(old) = replaces {
+            let changed = tx.execute(
+                "UPDATE study_notes SET replaced = 1
+                 WHERE id = ?1 AND study_uid = ?2 AND replaced = 0 AND deleted_at IS NULL",
+                params![old, study_uid],
+            )?;
+            if changed != 1 {
+                return Err(AppError::NotFound);
+            }
+        }
+        tx.execute(
+            "INSERT INTO study_notes (study_uid, author, text, ts, replaces) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![study_uid, author, text, now, replaces],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Marks a current note deleted (it stays in the history).
+    pub fn delete_study_note(&self, study_uid: &str, id: i64, by: &str, now: i64) -> Result<(), AppError> {
+        let conn = self.lock();
+        let changed = conn
+            .prepare_cached(
+                "UPDATE study_notes SET deleted_by = ?3, deleted_at = ?4
+                 WHERE id = ?1 AND study_uid = ?2 AND replaced = 0 AND deleted_at IS NULL",
+            )?
+            .execute(params![id, study_uid, by, now])?;
+        if changed != 1 {
+            return Err(AppError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// The author of a note of a study.
+    pub fn study_note_author(&self, study_uid: &str, id: i64) -> Result<Option<String>, AppError> {
+        let conn = self.lock();
+        let author = conn
+            .prepare_cached("SELECT author FROM study_notes WHERE id = ?1 AND study_uid = ?2")?
+            .query_row(params![id, study_uid], |r| r.get(0))
+            .optional()?;
+        Ok(author)
+    }
+
     /// True when the creator should hear about new files now: never told, or told more than
     /// `quiet_secs` ago (one email per batch, not one per file). The time is noted at once.
     pub fn upload_notice_due(&self, id: i64, now: i64, quiet_secs: i64) -> Result<bool, AppError> {
@@ -1699,6 +2079,27 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_keep_their_history() {
+        let (db, dir) = temp_db();
+        let uid = "1.2.3";
+        let first = db.add_study_note(uid, "ana", "owner called", None, 100).unwrap();
+        let second = db.add_study_note(uid, "ana", "owner called back", Some(first), 200).unwrap();
+        assert!(matches!(db.add_study_note(uid, "ana", "again", Some(first), 300), Err(AppError::NotFound)), "an old version");
+        assert!(matches!(db.add_study_note("9.9", "ana", "x", Some(second), 300), Err(AppError::NotFound)), "another study");
+        let other = db.add_study_note(uid, "ben", "second opinion", None, 300).unwrap();
+        assert_eq!(db.note_counts(&[uid.to_string(), "9.9".into()]).unwrap().get(uid), Some(&2));
+        db.delete_study_note(uid, other, "admin", 400).unwrap();
+        assert!(db.delete_study_note(uid, other, "admin", 401).is_err(), "deleted once");
+        let notes = db.study_notes(uid).unwrap();
+        assert_eq!(notes.len(), 3, "every version is kept");
+        assert!(notes[0].replaced && notes[1].replaces == Some(first) && notes[2].deleted_by.as_deref() == Some("admin"));
+        assert_eq!(db.note_counts(&[uid.to_string()]).unwrap().get(uid), Some(&1));
+        assert_eq!(db.study_note_author(uid, other).unwrap().as_deref(), Some("ben"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn temp_db() -> (Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("portal-db-test-{}", crate::util::random_token()));

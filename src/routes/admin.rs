@@ -13,7 +13,7 @@
 //!   * the last active administrator can never be removed.
 
 use crate::auth::{self, AuthUser};
-use crate::db::User;
+use crate::db::{AuditFilter, User};
 use crate::error::{AppError, AppResult};
 use crate::mailer;
 use crate::permissions::{Permission, PermissionSet};
@@ -66,7 +66,21 @@ fn validate_servers(state: &AppState, servers: Option<Vec<String>>) -> AppResult
     Ok(servers)
 }
 
-/// How the servers of an account are written in the audit log.
+/// The labels of a user form (`None` = every study), tidied and checked.
+fn validate_labels(labels: Option<Vec<String>>) -> AppResult<Option<Vec<String>>> {
+    let labels = labels.map(|mut list| {
+        crate::settings::tidy_server_keys(&mut list);
+        list
+    });
+    crate::settings::validate_label_access(&labels).map_err(|e| {
+        let mut chars = e.chars();
+        let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+        AppError::BadRequest(first + chars.as_str())
+    })?;
+    Ok(labels)
+}
+
+/// How the servers (or labels) of an account are written in the audit log.
 fn servers_text(servers: &Option<Vec<String>>) -> String {
     servers.as_ref().map_or_else(|| "all".into(), |list| list.join(","))
 }
@@ -118,6 +132,9 @@ pub struct CreateUser {
     /// The Orthanc servers it may use: `null` = all; absent = those of its role (all without one).
     #[serde(default, deserialize_with = "present")]
     servers: Option<Option<Vec<String>>>,
+    /// The labels of the studies it may see: `null` = every study; absent = those of its role.
+    #[serde(default, deserialize_with = "present")]
+    labels: Option<Option<Vec<String>>>,
 }
 
 pub async fn create_user(
@@ -137,6 +154,10 @@ pub async fn create_user(
         Some(servers) => validate_servers(&state, servers)?,
         None => state.settings.get().roles.iter().find(|r| r.key == role).and_then(|r| r.servers.clone()),
     };
+    let labels = match req.labels {
+        Some(labels) => validate_labels(labels)?,
+        None => state.settings.get().roles.iter().find(|r| r.key == role).and_then(|r| r.labels.clone()),
+    };
 
     let hash = auth::hash_password(req.password).await?;
     let mut user = state.db.create_user(&username, &hash, &permissions, &role)?;
@@ -148,15 +169,20 @@ pub async fn create_user(
         state.db.set_user_servers(user.id, &servers)?;
         user.servers = servers;
     }
+    if labels.is_some() {
+        state.db.set_user_labels(user.id, &labels)?;
+        user.labels = labels;
+    }
     state.db.audit(
         &admin.username,
         "user_created",
         &format!(
-            "{} [{}] role={} servers={}",
+            "{} [{}] role={} servers={} labels={}",
             user.username,
             permissions.to_db_string(),
             if role.is_empty() { "custom" } else { &role },
-            servers_text(&user.servers)
+            servers_text(&user.servers),
+            servers_text(&user.labels)
         ),
     );
     Ok(Json(user))
@@ -180,6 +206,9 @@ pub struct UpdateUser {
     /// The Orthanc servers it may use: `null` = all. Leave out to keep them.
     #[serde(default, deserialize_with = "present")]
     servers: Option<Option<Vec<String>>>,
+    /// The labels of the studies it may see: `null` = every study. Leave out to keep them.
+    #[serde(default, deserialize_with = "present")]
+    labels: Option<Option<Vec<String>>>,
 }
 
 pub async fn update_user(
@@ -219,6 +248,7 @@ pub async fn update_user(
 
     let email = req.email.as_deref().map(mailer::single_address).transpose().map_err(AppError::BadRequest)?;
     let servers = req.servers.map(|s| validate_servers(&state, s)).transpose()?;
+    let labels = req.labels.map(validate_labels).transpose()?;
 
     let hash = match password {
         Some(p) => Some(auth::hash_password(p).await?),
@@ -230,6 +260,10 @@ pub async fn update_user(
     }
     if let Some(servers) = &servers {
         state.db.set_user_servers(id, servers)?;
+    }
+    if let Some(labels) = &labels {
+        state.db.set_user_labels(id, labels)?;
+        crate::access::forget_user(id); // what this account may see changed: checked again
     }
     if req.reset_two_factor && (target.two_factor || target.totp_pending.is_some()) {
         state.db.disable_totp(id)?;
@@ -257,11 +291,12 @@ pub async fn update_user(
         &admin.username,
         "user_updated",
         &format!(
-            "{} [{}] role={} servers={} active={}{}",
+            "{} [{}] role={} servers={} labels={} active={}{}",
             updated.username,
             updated.permissions.to_db_string(),
             if updated.role.is_empty() { "custom" } else { &updated.role },
             servers_text(&updated.servers),
+            servers_text(&updated.labels),
             updated.active,
             if hash.is_some() { " password reset" } else { "" }
         ),
@@ -292,9 +327,51 @@ pub async fn delete_user(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// The filters of the Audit log page (all optional): `user`, `action`, `patient` (PatientID),
+/// `study` (StudyInstanceUID), `q` (text in the details), `from` / `to` (dates `YYYY-MM-DD`, both
+/// days included), `before` (paging: the id of the last entry shown) and `limit`.
 #[derive(Deserialize)]
 pub struct AuditParams {
     limit: Option<i64>,
+    user: Option<String>,
+    action: Option<String>,
+    patient: Option<String>,
+    study: Option<String>,
+    q: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    before: Option<i64>,
+}
+
+impl AuditParams {
+    fn filter(&self) -> AppResult<AuditFilter> {
+        let day = |value: &Option<String>| -> AppResult<Option<i64>> {
+            let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
+            let digits = crate::util::dicom_date(v)?; // YYYYMMDD, checked
+            let (y, m, d) = (digits[..4].parse::<i64>(), digits[4..6].parse::<u32>(), digits[6..].parse::<i64>());
+            let (Ok(y), Ok(m), Ok(d)) = (y, m, d) else {
+                return Err(AppError::BadRequest(format!("Invalid date '{v}'")));
+            };
+            if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                return Err(AppError::BadRequest(format!("Invalid date '{v}'")));
+            }
+            Ok(Some((crate::util::days_from_civil(y, m) + d - 1) * 86_400))
+        };
+        let text = |v: &Option<String>| {
+            v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(200).collect())
+        };
+        Ok(AuditFilter {
+            user: text(&self.user),
+            action: text(&self.action),
+            patient: text(&self.patient),
+            study: text(&self.study),
+            text: text(&self.q),
+            from: day(&self.from)?,
+            // The day given is included: up to the start of the next one.
+            to: day(&self.to)?.map(|t| t + 86_400),
+            before: self.before,
+        })
+    }
 }
 
 pub async fn audit_log(
@@ -304,5 +381,120 @@ pub async fn audit_log(
 ) -> AppResult<Json<Value>> {
     admin.require(Permission::Admin)?;
     let limit = params.limit.unwrap_or(200).clamp(1, 1000);
-    Ok(Json(json!({ "entries": state.db.recent_audit(limit)? })))
+    let filter = params.filter()?;
+    let entries = state.db.search_audit(&filter, limit)?;
+    // The next page starts after the last entry shown (none when this page is not full).
+    let next_before = (entries.len() as i64 == limit).then(|| entries.last().map(|e| e.id)).flatten();
+    Ok(Json(json!({ "entries": entries, "next_before": next_before, "actions": state.db.audit_actions()? })))
+}
+
+/// `GET /api/admin/audit/export?...`: the entries matching the same filters, as a CSV file (for a
+/// spreadsheet, or a request to see the access log of a patient). Read and sent in batches: the
+/// whole log is never held in memory, and the database is free between batches.
+pub async fn audit_export(
+    State(state): State<AppState>,
+    AuthUser(admin): AuthUser,
+    Query(params): Query<AuditParams>,
+) -> AppResult<axum::response::Response> {
+    admin.require(Permission::Admin)?;
+    let mut filter = params.filter()?;
+    state.db.audit(&admin.username, "audit_exported", &describe_filter(&filter));
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut chunk = String::from("id,time (UTC),user,action,patient ID,study UID,details\r\n");
+        loop {
+            let entries = match db.search_audit(&filter, 1000) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                    return;
+                }
+            };
+            for e in &entries {
+                let cells = [
+                    e.id.to_string(),
+                    utc_time(e.ts),
+                    e.username.clone(),
+                    e.action.clone(),
+                    e.patient.clone().unwrap_or_default(),
+                    e.study.clone().unwrap_or_default(),
+                    e.detail.clone(),
+                ];
+                chunk.push_str(&cells.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(","));
+                chunk.push_str("\r\n");
+            }
+            if tx.blocking_send(Ok(axum::body::Bytes::from(std::mem::take(&mut chunk)))).is_err() {
+                return; // the download was cancelled
+            }
+            match entries.last() {
+                Some(last) if entries.len() == 1000 => filter.before = Some(last.id),
+                _ => return,
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    let name = format!("audit-log-{}.csv", utc_time(crate::util::now_unix()).replace([' ', ':'], "-"));
+    axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from_stream(stream))
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// The filters of an export, for its own line in the audit log.
+fn describe_filter(f: &AuditFilter) -> String {
+    let mut parts = Vec::new();
+    for (name, value) in
+        [("user", &f.user), ("action", &f.action), ("patient", &f.patient), ("study", &f.study), ("text", &f.text)]
+    {
+        if let Some(v) = value {
+            parts.push(format!("{name}={v}"));
+        }
+    }
+    for (name, value) in [("from", f.from), ("to", f.to)] {
+        if let Some(v) = value {
+            parts.push(format!("{name}={}", utc_time(v)));
+        }
+    }
+    if parts.is_empty() {
+        "everything".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// `2026-12-04 10:30:00` (UTC).
+pub(crate) fn utc_time(ts: i64) -> String {
+    let (y, m, d) = crate::util::civil_from_days(ts.div_euclid(86_400));
+    let s = ts.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+/// One CSV cell: quoted when needed. A cell a spreadsheet would read as a formula (`=`, `+`, `-`,
+/// `@`...) gets a leading `'`: patient names and descriptions come from DICOM files anyone can write.
+pub(crate) fn csv_cell(value: &str) -> String {
+    let value =
+        if value.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{value}") } else { value.to_string() };
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_cells_are_quoted_and_never_formulas() {
+        assert_eq!(csv_cell("plain"), "plain");
+        assert_eq!(csv_cell("DOE, JOHN"), "\"DOE, JOHN\"");
+        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_cell("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_cell("-1"), "'-1");
+        assert_eq!(utc_time(0), "1970-01-01 00:00:00");
+    }
 }

@@ -72,7 +72,11 @@ async fn serve(
     if !settings.thumbnails_enabled {
         return Err(AppError::NotFound);
     }
-    let (orthanc, resource) = state.orthancs.resolve(user, &id)?;
+    let level = match kind {
+        Kind::Study => crate::access::Level::Study,
+        Kind::Series => crate::access::Level::Series,
+    };
+    let (orthanc, resource) = crate::access::resolve(state, user, &id, level).await?;
     let id = resource.id.clone();
     let width = normalised_width(query.size);
     let prefix = match kind {

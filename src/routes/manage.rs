@@ -60,6 +60,15 @@ enum Level {
 }
 
 impl Level {
+    /// The same level for the label check of [`crate::access`].
+    fn access(self) -> crate::access::Level {
+        match self {
+            Level::Study => crate::access::Level::Study,
+            Level::Series => crate::access::Level::Series,
+            Level::Instance => crate::access::Level::Instance,
+        }
+    }
+
     fn path(self) -> &'static str {
         match self {
             Level::Study => "studies",
@@ -157,12 +166,27 @@ fn same_server(resource: &ResourceRef, raw: &str) -> AppResult<String> {
 async fn delete(state: AppState, user: User, level: Level, id: String) -> AppResult<Json<Value>> {
     user.require_or_admin(Permission::Delete)?;
     feature(state.settings.get().allow_delete, "Deleting is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, level.access()).await?;
     let id = resource.id.clone();
     let what = if level == Level::Study { describe_study(&orthanc, &resource).await } else { resource.compound() };
-    orthanc.delete(&format!("/{}/{id}", level.path())).await?;
+    // Studies and series go to the recycle bin (while it is switched on); images are deleted for good.
+    let bin_level = match level {
+        Level::Study => Some(crate::recycle::BinLevel::Study),
+        Level::Series => Some(crate::recycle::BinLevel::Series),
+        Level::Instance => None,
+    };
+    let bin = match bin_level {
+        Some(bin_level) => {
+            crate::recycle::delete(&state, &orthanc, &resource.server, bin_level, &id, &user.username, "deleted").await?
+        }
+        None => {
+            orthanc.delete(&format!("/{}/{id}", level.path())).await?;
+            None
+        }
+    };
+    let what = if bin.is_some() { format!("{what} (kept in the recycle bin)") } else { what };
     state.db.audit(&user.username, &format!("delete_{}", level.path()), &what);
-    Ok(Json(json!({ "deleted": resource.compound() })))
+    Ok(Json(json!({ "deleted": resource.compound(), "recycle_bin": bin })))
 }
 
 pub async fn delete_study(
@@ -214,7 +238,7 @@ fn modify_body(replace: Map<String, Value>, keep_uids: bool, level: Level) -> Va
 async fn modify(state: AppState, user: User, level: Level, id: String, req: ModifyRequest) -> AppResult<Json<Value>> {
     user.require_or_admin(Permission::Edit)?;
     feature(state.settings.get().allow_modify, "Modifying is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, level.access()).await?;
     let id = resource.id.clone();
     let replace = replacements(level, &req.replace)?;
     let changes =
@@ -258,9 +282,11 @@ pub async fn move_study(
 ) -> AppResult<Json<Value>> {
     user.require_or_admin(Permission::Edit)?;
     feature(state.settings.get().allow_modify, "Modifying is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Study).await?;
     let id = resource.id.clone();
     let other = same_server(&resource, &req.patient_from_study)?;
+    let other_ref = ResourceRef { server: resource.server.clone(), id: other.clone() };
+    crate::access::check(&user, &orthanc, &other_ref, crate::access::Level::Study).await?;
     if other == id {
         return Err(AppError::BadRequest("Choose a study of another patient".into()));
     }
@@ -306,7 +332,7 @@ pub async fn move_series(
 ) -> AppResult<Json<Value>> {
     user.require_or_admin(Permission::Edit)?;
     feature(state.settings.get().allow_modify, "Modifying is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Series).await?;
     let id = resource.id.clone();
     let mut replace = Map::new();
     let target_text = if req.study == "new" {
@@ -317,6 +343,8 @@ pub async fn move_series(
         "a new study".to_string()
     } else {
         let other = same_server(&resource, &req.study)?;
+        let other_ref = ResourceRef { server: resource.server.clone(), id: other.clone() };
+        crate::access::check(&user, &orthanc, &other_ref, crate::access::Level::Study).await?;
         let target = orthanc.get_json(&format!("/studies/{other}")).await?;
         for tag in PATIENT_TAGS {
             replace.insert(tag.into(), json!(target["PatientMainDicomTags"][tag].as_str().unwrap_or("")));
@@ -365,7 +393,7 @@ async fn anonymize(
 ) -> AppResult<Json<Value>> {
     user.require_or_admin(Permission::Edit)?;
     feature(state.settings.get().allow_anonymize, "Anonymizing is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, level.access()).await?;
     let id = resource.id.clone();
     let mut replace = Map::new();
     for (tag, value) in [("PatientName", req.patient_name.trim()), ("PatientID", req.patient_id.trim())] {
@@ -440,7 +468,7 @@ pub async fn add_series(
 ) -> AppResult<Json<Value>> {
     user.require_or_admin(Permission::Edit)?;
     feature(state.settings.get().allow_add_series, "Adding a series is switched off")?;
-    let (orthanc, resource) = state.orthancs.resolve(&user, &id)?;
+    let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Study).await?;
     let id = resource.id.clone();
     if req.files.is_empty() || req.files.len() > 50 {
         return Err(AppError::BadRequest("Choose 1 to 50 files".into()));

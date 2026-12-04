@@ -120,7 +120,7 @@ async function newLink(admin, body) {
   await until(() => admin.$("form.settings-form"), 6000);
   const subtab = (name) => admin.$$(".subtabs [role=tab]").find((b) => b.textContent === name);
   const visibleSections = () => admin.$$("section.settings-section").filter((s) => !s.hidden).map((s) => s.querySelector("h2").textContent);
-  check("Settings tabs", admin.$$(".subtabs [role=tab]").map((b) => b.textContent).join() === "General,Appearance,Search & labels,Features,Orthanc,Network & sharing,Security & roles,Auto-forward,Backups,Users,DICOM nodes,Audit log,Jobs,System,Statistics,About",
+  check("Settings tabs", admin.$$(".subtabs [role=tab]").map((b) => b.textContent).join() === "General,Appearance,Search & labels,Features,Orthanc,Network & sharing,Security & roles,Auto-forward,Backups,Users,DICOM nodes,Audit log,Recycle bin,Jobs,System,Statistics,About",
     admin.$$(".subtabs [role=tab]").map((b) => b.textContent).join());
   check("no stray 'null' text on the page (it used to appear under the title)",
     !admin.$$("main *").some((el) => Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim() === "null")));

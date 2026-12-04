@@ -65,6 +65,9 @@ const root = document.getElementById("app");
 /** Does the signed-in user own this permission? (UI convenience only: the server enforces it.) */
 const can = (permission) => !!state.user && state.user.permissions.includes(permission);
 
+/** Is this account limited to the studies of some labels? (Never an administrator.) */
+const labelRestricted = () => !!state.user && state.user.labels != null && !can("admin");
+
 /** Is the OHIF browser viewer available? (Settings, and Orthanc's plugins when "automatic") */
 const hasOhif = () => !!(state.user && state.user.features && state.user.features.ohif);
 
@@ -753,6 +756,7 @@ const ICONS = {
   qr: ["M4 4h6v6H4z", "M14 4h6v6h-6z", "M4 14h6v6H4z", "M14 14h2v2h-2z", "M18 18h2v2h-2z", "M14 18h2", "M18 14h2"],
   disc: [{ c: [12, 12, 9] }, { c: [12, 12, 2.5] }, "M12 3a9 9 0 0 1 9 9"],                    // patient CD / USB
   servers: ["M4 4.5h16v6H4z", "M4 13.5h16v6H4z", "M7 7.5h.01", "M7 16.5h.01", "M10.5 7.5h6", "M10.5 16.5h6"], // Orthanc servers (the copies of a study)
+  note: ["M5 3.5h14v17H5z", "M8.5 8h7", "M8.5 12h7", "M8.5 16h4"],
   inbox: ["M3.5 13.5 6 5h12l2.5 8.5V19h-17z", "M3.5 13.5h5l1 2.5h5l1-2.5h5", "M12 6.5v5", "M9.8 9.4 12 11.6l2.2-2.2"], // files coming in
 };
 
@@ -839,14 +843,16 @@ const SIMPLE_PAGES = [
  * The Search page: the Studies and the Series searches, behind two small tabs.
  */
 function buildSimpleSearch() {
-  const kinds = [["studies", "Studies", STUDY_SEARCH], ["series", "Series", SERIES_SEARCH]];
+  // An account limited to some labels searches studies only (labels belong to studies).
+  const kinds = [["studies", "Studies", STUDY_SEARCH], ...(labelRestricted() ? [] : [["series", "Series", SERIES_SEARCH]])];
   if (!kinds.some(([id]) => id === state.simpleSearch)) state.simpleSearch = "studies";
+  const view = buildSearchView(kinds.find(([id]) => id === state.simpleSearch)[2]);
+  if (kinds.length < 2) return view;
   const tabs = h("div", { class: "subtabs", role: "tablist", "aria-label": "Search" },
     kinds.map(([id, label]) => h("button", {
       type: "button", role: "tab", "aria-selected": String(id === state.simpleSearch),
       onclick: () => { state.simpleSearch = id; renderApp(); },
     }, label)));
-  const view = buildSearchView(kinds.find(([id]) => id === state.simpleSearch)[2]);
   view.insertBefore(tabs, view.children[1]); // under the page title, above the filters
   return view;
 }
@@ -1109,7 +1115,12 @@ function openStudyDialog(study) {
     h("div", { class: "actions" }, studyActions(study, () => labelsSlot.replaceChildren(...[labelChips(study.labels)].flat()),
       (copy) => { dialog.close(); openStudyDialog(copyOf(study, copy)); })),
     seriesSlot,
-    h("div", { class: "dialog-actions" }, h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Close"))));
+    h("div", { class: "dialog-actions" },
+      // Administrators: who opened, looked at, downloaded or shared this study.
+      can("admin") && study.study_instance_uid
+        ? h("button", { class: "btn", type: "button", onclick: () => { dialog.close(); openAccessHistory(study); } }, "Access history")
+        : null,
+      h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Close"))));
   dialog.addEventListener("close", () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
@@ -1476,7 +1487,7 @@ function buildLabelPicker(initial, onChange) {
     box.replaceChildren(...[
       ...all.map((l) => toggle(selected.has(l.name), l.count == null ? l.name : `${l.name} (${l.count})`, t("Studies labelled {label}", { label: l.name }),
         () => { none = false; if (selected.has(l.name)) selected.delete(l.name); else selected.add(l.name); draw(); onChange(); }, labelColor(l.name))),
-      toggle(none, "Without labels", "Studies that have no label at all", () => { none = !none; selected.clear(); draw(); onChange(); }),
+      labelRestricted() ? null : toggle(none, "Without labels", "Studies that have no label at all", () => { none = !none; selected.clear(); draw(); onChange(); }),
       selected.size > 1
         ? h("select", { class: "label-mode", "aria-label": "Match", onchange: (e) => { mode = e.target.value; onChange(); } },
           h("option", { value: "any", selected: mode === "any" }, "any of them"),
@@ -1658,6 +1669,11 @@ function buildSearchView(cfg) {
     return h("label", null, field.label, input);
   });
 
+  // "Today", "Last 7 days"... next to the date boxes.
+  const quickDates = inputs.date_from && inputs.date_to && inputs.date_from.tagName === "INPUT"
+    ? buildQuickDates(inputs.date_from, inputs.date_to, () => run(0))
+    : null;
+
   const results = h("section", { class: "panel" });
 
   /** The current sort, and a click on a column title: that column, or the other direction. */
@@ -1754,9 +1770,12 @@ function buildSearchView(cfg) {
     class: "panel filters",
     onsubmit: (event) => { event.preventDefault(); run(0); },
   },
-    h("div", { class: "filter-grid" }, serverNodes, fieldNodes),
+    h("div", { class: "filter-grid" }, serverNodes, fieldNodes, quickDates),
     h("div", { class: "filter-actions" },
       h("button", { class: "btn primary", type: "submit" }, cfg.id === "series" ? "Search series" : "Search studies"),
+      cfg.id === "studies" && opts().csv_export
+        ? h("button", { class: "btn", type: "button", title: lookup("Every study this search finds (up to 5000), as a spreadsheet"), onclick: (e) => exportSearchCsv(searchParams(), e.currentTarget) }, "Export CSV")
+        : null,
       h("button", {
         class: "btn", type: "button",
         onclick: () => { for (const input of Object.values(inputs)) input.value = ""; delete memory.sort; delete memory.dir; run(0); },
@@ -1924,6 +1943,7 @@ function studyActions(study, onLabels = () => {}, onCopy = null) {
       ? actionButton("button", "patient", "Other studies of this patient", "All the studies of this patient", { class: "btn small", type: "button", onclick: () => openPatientStudies(study) })
       : null,
     canEditLabels() ? actionButton("button", "tag", "Labels", "Labels: put labels on this study or take them off", { class: "btn small", type: "button", onclick: () => openLabelsDialog(study, onLabels) }) : null,
+    opts().notes && study.study_instance_uid ? notesButton(study) : null,
     can("send") ? actionButton("button", "send", "Send to...", "Send to a DICOM node", { class: "btn small", type: "button", onclick: () => openSendDialog(study) }) : null,
     can("send") && severalServers()
       ? actionButton("button", "servers", "Copy to server...", "Copy this study to another Orthanc server", { class: "btn small", type: "button", onclick: () => openCopyDialog(study) })
@@ -2745,7 +2765,10 @@ function buildUsersView() {
         h("tbody", null, meta.users.map((u) => h("tr", null,
           h("td", null, h("span", { class: "patient" }, u.username), u.id === state.user.id ? h("span", { class: "sub" }, " (you)") : null),
           h("td", null, roleLabel(u.effective_role)),
-          h("td", null, u.permissions.length ? u.permissions.map((p) => h("span", { class: "chip perm" }, p)) : h("span", { class: "muted" }, "no access")),
+          h("td", null, u.permissions.length ? u.permissions.map((p) => h("span", { class: "chip perm" }, p)) : h("span", { class: "muted" }, "no access"),
+            u.labels != null && !u.permissions.includes("admin")
+              ? h("div", { class: "sub" }, lookup("Only studies labelled:"), " ", u.labels.map((l) => h("span", { class: "chip" }, l)))
+              : null),
           servers ? h("td", null, accountServers(u, meta)) : null,
           h("td", null, h("span", { class: `chip ${u.active ? "status-on" : "status-off"}` }, u.active ? "Active" : "Disabled"),
             u.two_factor ? [" ", h("span", { class: "chip", title: "Signs in with a code from a phone app too" }, "two-step")] : null,
@@ -2813,6 +2836,40 @@ function buildServerAccess(servers, initial, legend = "Servers this account can 
   };
 }
 
+/** Labels typed in a box: separated by commas or spaces, each once. */
+function parseLabels(text) {
+  return [...new Set(String(text || "").split(/[\s,;]+/).map((l) => l.trim()).filter(Boolean))];
+}
+
+/**
+ * "Studies this account can see: (o) All studies ( ) Only those with one of these labels: [...]".
+ * `initial` = null (every study) or a list of labels. `.value` = null or the labels typed.
+ */
+function buildLabelAccess(initial) {
+  const name = `labels-${Math.random().toString(36).slice(2)}`;
+  const allRadio = h("input", { type: "radio", name, checked: initial == null });
+  const onlyRadio = h("input", { type: "radio", name, checked: initial != null });
+  const input = h("input", { type: "text", value: (initial || []).join(", "), placeholder: "vet-smith, cardiology", "aria-label": "Labels" });
+  const sync = () => { input.hidden = !onlyRadio.checked; };
+  allRadio.addEventListener("change", sync);
+  onlyRadio.addEventListener("change", () => { sync(); input.focus(); });
+  sync();
+  const node = h("fieldset", { class: "perm-list label-access" }, h("legend", null, "Studies this account can see"),
+    h("label", { class: "check" }, allRadio, "All studies"),
+    h("label", { class: "check" }, onlyRadio, "Only the studies with one of these labels:"),
+    input);
+  return {
+    node,
+    get value() { return allRadio.checked ? null : parseLabels(input.value); },
+    set value(labels) {
+      allRadio.checked = labels == null;
+      onlyRadio.checked = labels != null;
+      input.value = (labels || []).join(", ");
+      sync();
+    },
+  };
+}
+
 /**
  * Modal form to create (`user` = null) or edit an account.
  * A role preset fills the permission checkboxes; they can still be adjusted by hand.
@@ -2850,11 +2907,14 @@ function openUserDialog(user, meta, reload) {
   const serverAccess = (meta.orthanc_servers || []).length > 1
     ? buildServerAccess(meta.orthanc_servers, user ? user.servers : (meta.presets.find((p) => p.key === initialRole) || {}).servers ?? null)
     : null;
+  // Which studies the account may see (a role gives its own).
+  const labelAccess = buildLabelAccess(user ? user.labels ?? null : (meta.presets.find((p) => p.key === initialRole) || {}).labels ?? null);
   const preset = h("select", {
     onchange: (event) => {
       const chosen = meta.presets.find((p) => p.key === event.target.value);
       if (chosen) for (const key of Object.keys(checks)) checks[key].checked = chosen.permissions.includes(key);
       if (chosen && serverAccess) serverAccess.value = chosen.servers ?? null;
+      if (chosen) labelAccess.value = chosen.labels ?? null;
     },
   }, h("option", { value: "", selected: !initialRole }, "Custom (no role)"),
   meta.presets.map((p) => h("option", { value: p.key, selected: p.key === initialRole }, p.label)));
@@ -2871,6 +2931,12 @@ function openUserDialog(user, meta, reload) {
       const servers = serverAccess ? { servers: serverAccess.value } : {};
       if (serverAccess && servers.servers && !servers.servers.length) {
         error.textContent = lookup("Tick at least one server, or choose All servers.");
+        error.hidden = false;
+        return;
+      }
+      servers.labels = labelAccess.value;
+      if (servers.labels && !servers.labels.length) {
+        error.textContent = lookup("Type at least one label, or choose All studies.");
         error.hidden = false;
         return;
       }
@@ -2908,6 +2974,8 @@ function openUserDialog(user, meta, reload) {
     h("fieldset", { class: "perm-list" }, h("legend", null, "Permissions"), permissionBoxes),
     serverAccess ? serverAccess.node : null,
     serverAccess ? h("p", { class: "hint" }, "The studies of the other servers do not exist for this account: they are not found, not shown and cannot be opened. Administrators can always use every server.") : null,
+    labelAccess.node,
+    h("p", { class: "hint" }, "Limited to some labels, the account only finds and opens the studies that carry at least one of them (for example the studies of one referring vet or one department); the others do not exist for it. It cannot search series. Administrators always see every study."),
     isNew ? null : h("label", { class: "perm-list" }, h("span", null, active, " Account is active")),
     h("div", { class: "dialog-actions" },
       h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Cancel"),
@@ -2918,33 +2986,349 @@ function openUserDialog(user, meta, reload) {
   dialog.showModal();
 }
 
+/**
+ * Notes on a study: the current ones (newest first), a box to write one, and the history (earlier
+ * versions and deleted notes). `onCount(n)` is told the number of current notes after each change.
+ */
+function openNotesDialog(study, onCount = () => {}) {
+  const list = h("div", { class: "notes" }, h("div", { class: "loading" }, "Loading notes..."));
+  const error = h("div", { class: "form-error", role: "alert", hidden: true });
+  const text = h("textarea", { rows: 3, maxlength: 4000, placeholder: lookup("Write a note about this study"), "aria-label": lookup("Note") });
+  let editing = null; // the id of the note being changed
+  const save = h("button", { class: "btn primary", type: "submit" }, "Add note");
+  const cancel = h("button", { class: "btn", type: "button", hidden: true, onclick: () => { editing = null; text.value = ""; sync(); } }, "Cancel the change");
+  const sync = () => { save.textContent = lookup(editing ? "Save the change" : "Add note"); cancel.hidden = !editing; };
+  const url = `/api/studies/${study.id}/notes`;
+
+  function draw(answer) {
+    const current = answer.notes.filter((n) => !n.replaced && n.deleted_at == null).reverse();
+    const old = answer.notes.filter((n) => n.replaced || n.deleted_at != null).reverse();
+    study.notes = current.length;
+    onCount(current.length);
+    const mine = (n) => n.author === answer.me || answer.admin;
+    const row = (n, past) => h("div", { class: past ? "note old" : "note" },
+      h("div", { class: "note-head" }, h("b", null, n.author), " ", h("span", { class: "muted" }, formatTimestamp(n.ts)),
+        n.replaces ? h("span", { class: "muted" }, " ", lookup("(changed)")) : null,
+        n.replaced ? h("span", { class: "muted" }, " ", lookup("(earlier version)")) : null,
+        n.deleted_at ? h("span", { class: "muted" }, " ", t("(deleted by {user}, {date})", { user: n.deleted_by, date: formatTimestamp(n.deleted_at) })) : null),
+      h("div", { class: "note-text" }, n.text),
+      !past && mine(n) ? h("div", { class: "actions" },
+        h("button", { class: "btn small", type: "button", onclick: () => { editing = n.id; text.value = n.text; sync(); text.focus(); } }, "Change"),
+        h("button", {
+          class: "btn small danger", type: "button",
+          onclick: async () => {
+            if (!confirm(lookup("Delete this note? It stays in the history."))) return;
+            try { draw(await api("DELETE", `${url}/${n.id}`)); } catch (e) { toastError(e); }
+          },
+        }, "Delete")) : null);
+    list.replaceChildren(...[
+      current.length ? h("div", null, current.map((n) => row(n, false))) : h("p", { class: "muted" }, "No note on this study yet."),
+      old.length ? h("details", { class: "note-history" }, h("summary", null, t("History: {n} earlier versions and deleted notes", { n: old.length })), old.map((n) => row(n, true))) : null,
+    ].filter(Boolean));
+  }
+
+  const dialog = h("dialog", { class: "notes-dialog" }, h("form", {
+    class: "dialog-form",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      try {
+        draw(await api("POST", url, { text: text.value, replaces: editing }));
+        editing = null;
+        text.value = "";
+        sync();
+      } catch (e) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    },
+  },
+    h("h2", null, t("Notes: {patient}", { patient: formatName(study.patient_name) || study.patient_id || "" })),
+    h("p", { class: "muted" }, [formatDicomDate(study.study_date), study.study_description].filter(Boolean).join("  ·  ")),
+    list,
+    error,
+    text,
+    h("div", { class: "dialog-actions" },
+      cancel, save,
+      h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Close"))));
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  api("GET", url).then(draw).catch((e) => list.replaceChildren(h("div", { class: "empty" }, e.message)));
+}
+
+/** The Notes button of a study, with the number of its notes. */
+function notesButton(study) {
+  const badge = h("span", { class: "count-badge", hidden: !study.notes }, String(study.notes || ""));
+  const button = actionButton("button", "note", "Notes", "Notes on this study (with their history)", {
+    class: study.notes ? "btn small has-notes" : "btn small", type: "button",
+    onclick: () => openNotesDialog(study, (n) => {
+      badge.textContent = String(n);
+      badge.hidden = !n;
+      button.classList.toggle("has-notes", n > 0);
+    }),
+  });
+  button.append(badge);
+  return button;
+}
+
+/** "Today", "Yesterday", "Last 7 days", "Last 30 days", "Any date": fills the two date boxes. */
+function buildQuickDates(fromInput, toInput, onPick) {
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const ago = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return iso(d); };
+  const ranges = [["Today", 0, 0], ["Yesterday", 1, 1], ["Last 7 days", 6, 0], ["Last 30 days", 29, 0], ["Any date", null, null]];
+  const buttons = ranges.map(([label, from, to]) => {
+    const button = h("button", {
+      type: "button", class: "chip-toggle",
+      onclick: () => {
+        fromInput.value = from == null ? "" : ago(from);
+        toInput.value = to == null ? "" : ago(to);
+        mark();
+        onPick();
+      },
+    }, label);
+    button.range = () => (from == null ? ["", ""] : [ago(from), ago(to)]);
+    return button;
+  });
+  const mark = () => {
+    for (const b of buttons) {
+      const [from, to] = b.range();
+      b.setAttribute("aria-pressed", String(fromInput.value === from && toInput.value === to && !!(from || b === buttons[buttons.length - 1])));
+    }
+  };
+  fromInput.addEventListener("change", mark);
+  toInput.addEventListener("change", mark);
+  mark();
+  return h("div", { class: "field wide quick-dates" }, h("span", { class: "field-label" }, "Quick dates"), h("div", { class: "chips" }, buttons));
+}
+
+/** "Export CSV" of a studies search: every page of it (up to 5000 studies), as a spreadsheet. */
+async function exportSearchCsv(params, button) {
+  button.disabled = true;
+  try {
+    const url = `/api/studies/export.csv?${params}`;
+    const response = await fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "portal" } });
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new ApiError(translateMessage((data && data.error) || "") || t("Request failed ({status})", { status: response.status }), response.status);
+    }
+    const blob = await response.blob();
+    const link = h("a", { href: URL.createObjectURL(blob), download: `studies-${new Date().toISOString().slice(0, 10)}.csv` });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    if (response.headers.get("X-Export-Complete") === "false") toast("Only the first studies were exported: narrow the search to export the rest.", "info", 6000);
+  } catch (e) {
+    toastError(e);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/**
+ * Configuration > Recycle bin: the deleted studies and series kept for a while (restore, delete
+ * for good), and what the retention rule would delete.
+ */
+function buildRecycleView() {
+  const container = h("section", { class: "panel" }, h("div", { class: "loading" }, "Loading..."));
+  const retention = h("section", { class: "panel" });
+
+  async function load() {
+    try {
+      const bin = await api("GET", "/api/admin/recycle");
+      const head = h("p", { class: "muted" }, bin.days > 0
+        ? t("Deleted studies and series stay here for {days} days ({size} in all), then they are deleted for good. Settings > Features changes the number of days.", { days: bin.days, size: formatBytes(bin.total_size) })
+        : t("The recycle bin is switched off: deleting is final (Settings > Features). What it still holds ({size}) stays until it is deleted here.", { size: formatBytes(bin.total_size) }));
+      if (!bin.entries.length) {
+        container.replaceChildren(head, h("div", { class: "empty" }, "The recycle bin is empty."));
+        return;
+      }
+      container.replaceChildren(head, h("div", { class: "table-wrap" }, h("table", { class: "data" },
+        h("thead", null, h("tr", null, ["Deleted", "By", "Patient", "Study date", "What", "Size", "Leaves the bin", "Actions"].map((c) => h("th", { class: c === "Size" ? "num" : (c === "Actions" ? "num" : null) }, c)))),
+        h("tbody", null, bin.entries.map((e) => h("tr", null,
+          h("td", null, formatTimestamp(e.deleted_at)),
+          h("td", null, e.reason === "retention" ? h("span", { class: "chip" }, "retention") : e.deleted_by),
+          h("td", null, h("span", { class: "patient" }, formatName(e.patient_name) || dash()), e.patient_id ? h("div", { class: "sub" }, e.patient_id) : null),
+          h("td", null, formatDicomDate(e.study_date) || dash()),
+          h("td", null, h("span", { class: "chip" }, e.level === "series" ? "series" : "study"), " ", e.description || dash(),
+            e.labels.length ? h("div", null, labelChips(e.labels)) : null,
+            severalServers() ? h("div", { class: "sub" }, serverName(e.server)) : null),
+          h("td", { class: "num" }, formatBytes(e.size)),
+          h("td", null, e.expires_at ? formatTimestamp(e.expires_at) : dash()),
+          h("td", null, h("div", { class: "actions" },
+            h("button", {
+              class: "btn small", type: "button",
+              onclick: async (event) => {
+                const button = event.currentTarget;
+                button.disabled = true;
+                try {
+                  await api("POST", `/api/admin/recycle/${e.id}/restore`);
+                  toast("Restored: it is back in the archive.");
+                  window.dispatchEvent(new Event("portal-archive-changed"));
+                  load();
+                } catch (err) { toastError(err); button.disabled = false; }
+              },
+            }, "Restore"),
+            h("button", {
+              class: "btn small danger", type: "button",
+              onclick: async () => {
+                if (!confirm(lookup("Delete it for good? It cannot be restored afterwards."))) return;
+                try { await api("DELETE", `/api/admin/recycle/${e.id}`); toast("Deleted for good."); load(); } catch (err) { toastError(err); }
+              },
+            }, "Delete for good")))))))));
+    } catch (e) {
+      container.replaceChildren(h("div", { class: "empty" }, e.message));
+    }
+  }
+
+  async function loadRetention() {
+    retention.replaceChildren(h("h3", null, "Retention"), h("div", { class: "loading" }, "Loading..."));
+    try {
+      const r = await api("GET", "/api/admin/retention");
+      if (!r.enabled) {
+        retention.replaceChildren(h("h3", null, "Retention"),
+          h("p", { class: "muted" }, "Off: studies are kept for ever. Settings > Features can delete the studies older than a number of years automatically (through the recycle bin)."));
+        return;
+      }
+      const total = r.servers.reduce((n, s) => n + (s.count || 0), 0);
+      retention.replaceChildren(h("h3", null, "Retention"),
+        h("p", null, t("Studies dated before {date} are deleted once a day, through the recycle bin ({years} years).", { date: formatDicomDate(r.before), years: r.years }),
+          r.keep_label ? [" ", t("Studies with the label {label} are kept.", { label: r.keep_label })] : null),
+        h("p", null, h("b", null, t("{n} studies would be deleted now.", { n: total }))),
+        r.servers.map((s) => h("div", null,
+          severalServers() ? h("h4", null, s.label) : null,
+          s.error ? h("p", { class: "form-error" }, s.error) : null,
+          s.examples && s.examples.length
+            ? h("ul", { class: "plain" }, s.examples.map((x) => h("li", null, `${formatDicomDate(x.study_date)}  ${formatName(x.patient_name)} (${x.patient_id})  ${x.study_description || ""}`)))
+            : null)),
+        h("div", { class: "filter-actions" },
+          h("button", {
+            class: "btn danger", type: "button", disabled: total === 0,
+            onclick: async (event) => {
+              if (!confirm(t("Delete the {n} expired studies now (through the recycle bin)?", { n: total }))) return;
+              const button = event.currentTarget;
+              button.disabled = true;
+              try {
+                const done = await api("POST", "/api/admin/retention/run");
+                toast(t("{n} studies deleted.", { n: done.deleted }));
+                load();
+                loadRetention();
+              } catch (e) { toastError(e); button.disabled = false; }
+            },
+          }, "Apply now")));
+    } catch (e) {
+      retention.replaceChildren(h("h3", null, "Retention"), h("div", { class: "empty" }, e.message));
+    }
+  }
+
+  load();
+  loadRetention();
+  return h("div", { class: "view" },
+    h("div", { class: "page-head" }, h("h2", null, "Recycle bin"),
+      h("button", { class: "btn", type: "button", onclick: () => { load(); loadRetention(); } }, "Refresh")),
+    container, retention);
+}
+
 /** The "Audit log" tab: who did what, newest first. */
-function buildAuditView() {
-  const container = h("section", { class: "panel" });
+/** Filters the Audit log opens with (set by "Access history" of a study, then forgotten). */
+let auditPreset = null;
 
-  async function load() {
-    container.replaceChildren(h("div", { class: "loading" }, "Loading..."));
+/** Opens Settings > Audit log on the accesses to one study (administrators). */
+function openAccessHistory(study) {
+  auditPreset = { study: study.study_instance_uid };
+  openSettings("audit");
+}
+
+/**
+ * Settings > Audit log: who did what, searchable by person, action, patient, study, text and dates;
+ * page by page (newest first) and exported as CSV with the same filters.
+ */
+function buildAuditView() {
+  const preset = auditPreset || {};
+  auditPreset = null;
+  const container = h("section", { class: "panel" });
+  const input = (name, label, type = "text", value = "") => {
+    const el = h("input", { name, type, value, "aria-label": t(label), placeholder: type === "text" ? t(label) : null, autocomplete: "off" });
+    return { el, field: h("label", null, label, el) };
+  };
+  const user = input("user", "User");
+  const patient = input("patient", "Patient ID");
+  const study = input("study", "Study UID", "text", preset.study || "");
+  const text = input("q", "Text in the details");
+  const from = input("from", "From", "date");
+  const to = input("to", "To", "date");
+  const action = h("select", { name: "action", "aria-label": t("Action") }, h("option", { value: "" }, t("Every action")));
+  const filters = () => {
+    const params = new URLSearchParams();
+    for (const el of [user.el, patient.el, study.el, text.el, from.el, to.el, action]) if (el.value.trim()) params.set(el.name, el.value.trim());
+    return params;
+  };
+  const exportLink = h("a", { class: "btn", href: "#", download: "" }, "Export CSV");
+  const tbody = h("tbody");
+  const more = h("button", { class: "btn", type: "button", hidden: true }, "Older entries");
+  let before = null;
+  // Only the answer to the latest search is shown.
+  let seq = 0;
+
+  function row(e) {
+    const filterBy = (el, value) => h("button", {
+      class: "link-button", type: "button", title: t("Show only these entries"),
+      onclick: () => { el.value = value; load(); },
+    }, document.createTextNode(value));
+    return h("tr", null,
+      h("td", { class: "nowrap" }, formatTimestamp(e.ts)),
+      h("td", null, filterBy(user.el, e.username)),
+      h("td", null, h("span", { class: "chip" }, document.createTextNode(e.action))),
+      h("td", { class: "mono" }, e.patient ? filterBy(patient.el, e.patient) : ""),
+      h("td", { class: "mono" }, document.createTextNode(e.detail)),
+      h("td", { class: "mono small" }, e.study ? filterBy(study.el, e.study) : ""));
+  }
+
+  async function load(append = false) {
+    const mine = ++seq;
+    const params = filters();
+    exportLink.href = `/api/admin/audit/export?${params}`;
+    params.set("limit", "200");
+    if (append && before) params.set("before", String(before));
+    if (!append) container.replaceChildren(h("div", { class: "loading" }, "Loading..."));
     try {
-      const data = await api("GET", "/api/admin/audit?limit=300");
-      container.replaceChildren(data.entries.length
+      const data = await api("GET", `/api/admin/audit?${params}`);
+      if (mine !== seq) return;
+      const chosen = action.value;
+      action.replaceChildren(h("option", { value: "" }, t("Every action")),
+        ...(data.actions || []).map((a) => h("option", { value: a, selected: a === chosen }, document.createTextNode(a))));
+      if (!append) tbody.replaceChildren();
+      tbody.append(...data.entries.map(row));
+      before = data.next_before;
+      more.hidden = !before;
+      container.replaceChildren(tbody.children.length
         ? h("div", { class: "table-wrap" }, h("table", { class: "data" },
-            h("thead", null, h("tr", null, ["Time", "User", "Action", "Details"].map((t) => h("th", null, t)))),
-            h("tbody", null, data.entries.map((e) => h("tr", null,
-              h("td", { class: "nowrap" }, formatTimestamp(e.ts)),
-              h("td", null, e.username),
-              h("td", null, h("span", { class: "chip" }, e.action)),
-              h("td", { class: "mono" }, e.detail))))))
-        : h("div", { class: "empty" }, "Nothing recorded yet."));
+            h("thead", null, h("tr", null, ["Time", "User", "Action", "Patient ID", "Details", "Study UID"].map((c) => h("th", null, c)))),
+            tbody))
+        : h("div", { class: "empty" }, "Nothing recorded matches these filters."), more);
     } catch (e) {
+      if (mine !== seq) return;
       container.replaceChildren(h("div", { class: "empty" }, e.message));
       toastError(e);
     }
   }
+  more.addEventListener("click", () => load(true));
+
+  const form = h("form", { class: "panel pad audit-filters" },
+    h("p", { class: "muted" }, "Every access to a patient's images is recorded with the patient's ID and the study: who opened the study, looked at its images (in any viewer), downloaded, exported, sent or shared it. Click a user, a patient or a study in the list to see only theirs."),
+    h("div", { class: "form-grid" }, user.field, h("label", null, "Action", action), patient.field, study.field, text.field, from.field, to.field),
+    h("div", { class: "actions" },
+      h("button", { class: "btn primary", type: "submit" }, "Search"),
+      h("button", { class: "btn", type: "button", onclick: () => { for (const el of [user.el, patient.el, study.el, text.el, from.el, to.el, action]) el.value = ""; load(); } }, "Clear"),
+      exportLink));
+  form.addEventListener("submit", (e) => { e.preventDefault(); load(); });
+  action.addEventListener("change", () => load());
 
   load();
   return h("div", { class: "view" },
-    h("div", { class: "page-head" }, h("h2", null, "Audit log"), h("button", { class: "btn", type: "button", onclick: load }, "Refresh")),
-    container);
+    h("div", { class: "page-head" }, h("h2", null, "Audit log"), h("button", { class: "btn", type: "button", onclick: () => load() }, "Refresh")),
+    form, container);
 }
 
 /* ====================================================================
@@ -4305,6 +4689,10 @@ const SETTINGS_FIELDS = {
     { key: "bulk_actions", label: "Tick boxes on the studies lists, to act on several studies at once", type: "checkbox", wide: true,
       hint: "Download them in one ZIP, send them, share them with one link, put a label on them, open them together, delete them: what each person may do." },
     { key: "multi_study_shares", label: "One share link for several studies", type: "checkbox", wide: true },
+    { key: "study_notes", label: "Notes on studies", type: "checkbox", wide: true,
+      hint: "A Notes button on each study: free text for the staff (\"owner called\", \"second opinion asked\"...), with who wrote it and when. A change keeps the earlier version in the history; only its author or an administrator can change or delete a note." },
+    { key: "search_csv_export", label: "Export the search results as CSV", type: "checkbox", wide: true,
+      hint: "An Export CSV button on the Studies search: every study the search finds (up to 5000), for a spreadsheet. Needs the download permission; each export is in the audit log." },
     { key: "instance_browser", label: "Images, DICOM tags and PDF reports", type: "checkbox", wide: true,
       hint: "An Images button on each series: the list of images, a picture of each, all their DICOM tags; and a PDF button on studies that contain a report." },
     { key: "single_file_download", label: "Download one image (a single DICOM file)", type: "checkbox", wide: true, hint: "Needs the download permission." },
@@ -4312,7 +4700,13 @@ const SETTINGS_FIELDS = {
     { key: "download_name_template", label: "Name of downloaded ZIP files", maxlength: 120, placeholder: "{patient_id}_{study_date}_{id}",
       hint: "With {patient_id}, {patient_name}, {study_date}, {description}, {accession}, {modality} and {id} (the start of Orthanc's id)." },
     { key: "allow_delete", label: "Delete studies, series and images", type: "checkbox", wide: true,
-      hint: "For people with the delete permission (and administrators). Every deletion is in the audit log. It cannot be undone." },
+      hint: "For people with the delete permission (and administrators). Every deletion is in the audit log. Deleted studies and series go to the recycle bin (below); single images are deleted for good." },
+    { key: "recycle_bin_days", label: "Keep deleted studies in the recycle bin for (days)", type: "number", min: 0, max: 3650,
+      hint: "Default: 30 days. A copy (Orthanc's ZIP) is kept in the portal's data folder, and an administrator can restore it from Configuration > Recycle bin. 0 = deleting is final. Mind the disk space: the copies take as much room as the studies." },
+    { key: "retention_years", label: "Delete studies older than (years)", type: "number", min: 0, max: 100,
+      hint: "By their study date, once a day, through the recycle bin, on every Orthanc server. 0 = keep for ever (default). Configuration > Recycle bin shows what it would delete before you switch it on." },
+    { key: "retention_keep_label", label: "Studies with this label are never deleted by age", maxlength: 64, placeholder: "keep",
+      hint: "Put this label on the studies to keep for ever (legal cases, teaching). Empty = no exception." },
     { key: "allow_modify", label: "Change patient, study and series details; move studies and series", type: "checkbox", wide: true,
       hint: "For people with the edit permission. Moves a study to another patient, a series to another (or a new) study." },
     { key: "allow_anonymize", label: "Anonymize studies and series", type: "checkbox", wide: true, hint: "Edit permission. Makes an anonymized copy (or replaces the original)." },
@@ -4461,7 +4855,7 @@ function buildBrandImagePicker(kind, title, hint, accept) {
  * form). `get()` returns the roles as the server expects them.
  */
 function buildRolesEditor(roles, defaults, permissions, servers = []) {
-  const clone = (list) => list.map((r) => ({ key: r.key, label: r.label, permissions: [...r.permissions], servers: r.servers ? [...r.servers] : null }));
+  const clone = (list) => list.map((r) => ({ key: r.key, label: r.label, permissions: [...r.permissions], servers: r.servers ? [...r.servers] : null, labels: r.labels ? [...r.labels] : null }));
   let rows = clone(roles);
   const list = h("div", { class: "roles" });
 
@@ -4474,7 +4868,16 @@ function buildRolesEditor(roles, defaults, permissions, servers = []) {
         onchange: (e) => { role.permissions = e.target.checked ? [...new Set([...role.permissions, p.key])] : role.permissions.filter((k) => k !== p.key); },
       }), p.key))),
     servers.length > 1 ? roleServers(role) : null,
+    roleLabels(role),
     h("button", { class: "btn small danger", type: "button", onclick: () => { rows.splice(index, 1); draw(); } }, "Remove"))));
+  /** "Only studies labelled: [...]" of one role (empty = every study). */
+  function roleLabels(role) {
+    return h("label", { class: "role-perms role-labels" }, h("span", { class: "muted" }, lookup("Only studies labelled:")),
+      h("input", {
+        type: "text", value: (role.labels || []).join(", "), placeholder: "every study", "aria-label": "Only studies labelled:",
+        oninput: (e) => { const list = parseLabels(e.target.value); role.labels = list.length ? list : null; },
+      }));
+  }
   /** "Servers: [x] All  [ ] Main [ ] Archive" of one role (with several Orthanc servers). */
   function roleServers(role) {
     const all = h("input", { type: "checkbox", checked: role.servers == null });
@@ -4494,7 +4897,7 @@ function buildRolesEditor(roles, defaults, permissions, servers = []) {
       h("button", { class: "btn small", type: "button", onclick: () => { rows.push({ key: "", label: "", permissions: ["read", "visualize"] }); draw(); } }, "Add role"),
       h("button", { class: "btn small", type: "button", onclick: () => { rows = clone(defaults); draw(); } }, "Restore default roles")));
 
-  return { node, get: () => rows.map((r) => ({ key: r.key.trim(), label: r.label.trim(), permissions: r.permissions, servers: r.servers ?? null })) };
+  return { node, get: () => rows.map((r) => ({ key: r.key.trim(), label: r.label.trim(), permissions: r.permissions, servers: r.servers ?? null, labels: r.labels ?? null })) };
 }
 
 /**
@@ -4751,6 +5154,7 @@ const SETTINGS_TABS = [
   { id: "users", label: "Users", build: buildUsersView },
   { id: "nodes", label: "DICOM nodes", build: buildNodesView },
   { id: "audit", label: "Audit log", build: buildAuditView },
+  { id: "recycle", label: "Recycle bin", build: buildRecycleView },
   { id: "jobs", label: "Jobs", build: buildJobsView, when: () => !!opts().jobs_page },
   { id: "system", label: "System", build: buildSystemView, when: () => !!opts().system_page },
   { id: "stats", label: "Statistics", build: buildStatsView, when: () => !!opts().stats_page },
@@ -5498,7 +5902,9 @@ function openBulkLabelDialog(studies) {
 function deleteStudies(studies, done = () => {}) {
   const many = studies.length > 1;
   formDialog(many ? t("Delete {n} studies?", { n: studies.length }) : "Delete this study?",
-    "The images are removed from the archive for good. This cannot be undone.",
+    opts().recycle_bin
+      ? "The images are removed from the archive. A copy goes to the recycle bin, from where an administrator can restore it for a while."
+      : "The images are removed from the archive for good. This cannot be undone.",
     h("ul", null, studies.slice(0, 10).map((s) => h("li", null, studyLine(s))), studies.length > 10 ? h("li", null, t("and {n} more", { n: studies.length - 10 })) : null),
     many ? t("Delete {n} studies", { n: studies.length }) : "Delete the study", async () => {
       for (const s of studies) await api("DELETE", `/api/studies/${s.id}`);
@@ -5761,7 +6167,7 @@ function seriesManageMenu(series, study) {
     o.modify ? ["Change the series details...", () => openModifyDialog("series", series)] : null,
     o.modify && study ? ["Move to another study...", () => openMoveSeriesDialog(series, study)] : null,
     o.anonymize ? ["Anonymize...", () => openAnonymizeDialog("series", series)] : null,
-    o.delete ? ["Delete...", () => formDialog("Delete this series?", "Its images are removed from the archive for good.", null, "Delete the series", async () => {
+    o.delete ? ["Delete...", () => formDialog("Delete this series?", opts().recycle_bin ? "Its images are removed from the archive. A copy goes to the recycle bin, from where an administrator can restore it for a while." : "Its images are removed from the archive for good.", null, "Delete the series", async () => {
       await api("DELETE", `/api/series/${series.id}`);
       toast("Series deleted.");
       archiveChanged();

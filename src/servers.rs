@@ -511,6 +511,7 @@ mod tests {
             totp_secret: None,
             totp_pending: None,
             servers: servers.map(|s| s.iter().map(|k| k.to_string()).collect()),
+            labels: None,
         }
     }
 

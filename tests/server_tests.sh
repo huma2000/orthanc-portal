@@ -935,6 +935,37 @@ ok "adding a series of PDF files" "$(body $F $ED /api/studies/$SID/add-series -X
 ok "...created as a DOC series of the study" "$(tail -1 "$WORK/create_dicom.log" | py "d['parent']+' '+d['tags']['Modality']")" "$SID DOC"
 ok "...only PDF, PNG and JPEG (400)" "$(code $F $ED POST /api/studies/$SID/add-series -H "$J" -d '{"files":["data:text/html;base64,PGgxPg=="]}')" "400"
 ok "...needs edit (403)" "$(code $F $RD POST /api/studies/$SID/add-series -H "$J" -d '{"files":["data:application/pdf;base64,JVBERi0xLjQK"]}')" "403"
+echo "-- the recycle bin and the retention rule"
+BIN=$(body $F $A /api/admin/recycle)
+ok "a deleted study and series are kept in the recycle bin" "$(echo "$BIN" | py "sorted((e['level'], e['orthanc_id']) for e in d['entries'])")" "[('series', '$SR_ID'), ('study', '$S2')]"
+ok "...with the patient, its size and when it leaves" "$(echo "$BIN" | py "[(e['patient_id'], e['size'] > 0, e['expires_at'] - e['deleted_at']) for e in d['entries'] if e['level'] == 'study']")" "[('P-001', True, 2592000)]"
+ok "...a single image is deleted for good" "$(echo "$BIN" | py "any(e['orthanc_id'] == 'a2' for e in d['entries'])")" "False"
+has "...the audit log says it is kept" "$(body $F $A '/api/admin/audit?action=delete_studies&limit=1')" "kept in the recycle bin"
+ok "only administrators see the bin (403)" "$(code $F $DL GET /api/admin/recycle)" "403"
+BS=$(echo "$BIN" | py "[e['id'] for e in d['entries'] if e['level'] == 'study'][0]")
+BR=$(echo "$BIN" | py "[e['id'] for e in d['entries'] if e['level'] == 'series'][0]")
+ok "a study is restored" "$(code $F $A POST /api/admin/recycle/$BS/restore)" "200"
+ok "...Orthanc received the whole ZIP back" "$(tail -1 "$WORK/upload.log" | py "d['len']")" "20000"
+ok "...and it left the bin" "$(body $F $A /api/admin/recycle | py "[e['level'] for e in d['entries']]")" "['series']"
+has "...in the audit log, with the patient" "$(body $F $A '/api/admin/audit?action=recycle_restored&limit=1')" "P-001"
+ok "restoring it twice: 404" "$(code $F $A POST /api/admin/recycle/$BS/restore)" "404"
+ok "a series is deleted for good from the bin" "$(code $F $A DELETE /api/admin/recycle/$BR)/$(body $F $A /api/admin/recycle | py "len(d['entries'])")" "200/0"
+put $A '{"recycle_bin_days":0}' > /dev/null
+ok "bin switched off: deleting is final" "$(body $F $DL /api/studies/$S2 -X DELETE | py "d['recycle_bin']")/$(body $F $A /api/admin/recycle | py "len(d['entries'])")" "None/0"
+put $A '{"recycle_bin_days":30}' > /dev/null
+ok "the label that spares studies must be a label (400)" "$(put $A '{"retention_keep_label":"with space"}' | tail -1)" "400"
+ok "retention is off by default" "$(body $F $A /api/admin/retention | py "d['enabled']")/$(code $F $A POST /api/admin/retention/run)" "False/400"
+put $A '{"retention_years":1,"labels_enabled":true,"available_labels":[]}' > /dev/null
+ok "retention: what it would delete, before it does" "$(body $F $A /api/admin/retention | py "(d['years'], d['keep_label'], d['servers'][0]['count'], len(d['examples']) if 'examples' in d else len(d['servers'][0]['examples']))")" "(1, 'keep', 1, 1)"
+ok "...asked to Orthanc: older than the cut-off date, without the keep label" "$(grep '"StudyDate": "-' $WORK/find.log | tail -1 | py "(d['Query']['StudyDate'][:1], d['Labels'], d['LabelsConstraint'])")" "('-', ['keep'], 'None')"
+body $F $A /api/studies/$SID/labels/keep -X PUT > /dev/null
+ok "...a study with the keep label is spared" "$(body $F $A /api/admin/retention | py "d['servers'][0]['count']")" "0"
+body $F $A /api/studies/$SID/labels/keep -X DELETE > /dev/null
+ok "applied now: the expired study goes to the bin" "$(body $F $A /api/admin/retention/run -X POST | py "d['deleted']")/$(body $F $A /api/admin/recycle | py "[e['reason'] for e in d['entries']]")" "1/['retention']"
+has "...written in the audit log with the patient" "$(body $F $A '/api/admin/audit?action=retention_deleted&limit=1')" "P-001"
+put $A '{"retention_years":0}' > /dev/null
+for id in $(body $F $A /api/admin/recycle | py "' '.join(str(e['id']) for e in d['entries'])"); do body $F $A /api/admin/recycle/$id -X DELETE > /dev/null; done
+
 put $A '{"allow_delete":false,"allow_modify":false,"allow_anonymize":false,"allow_add_series":false}' > /dev/null
 ok "switched off again: nothing of it works (403 x4)" "$(code $F $DL DELETE /api/series/$SERIES_ID) $(code $F $ED POST /api/studies/$SID/modify -H "$J" -d '{"replace":{"PatientName":"X"}}') $(code $F $ED POST /api/studies/$SID/anonymize -H "$J" -d '{}') $(code $F $ED POST /api/studies/$SID/add-series -H "$J" -d '{"files":[]}')" "403 403 403 403"
 
@@ -977,6 +1008,96 @@ ok "bad values are refused before anything is deleted (400)" "$(code $F $PL PUT 
 ok "deleting it" "$(code $F $PL DELETE /api/worklists/$(body $F $PL /api/worklists | py "d[0]['id']"))/$(body $F $PL /api/worklists | py "len(d)")" "200/0"
 ok "needs the worklists permission (403)" "$(code $F $RD GET /api/worklists)" "403"
 put $A '{"worklists_enabled":false}' > /dev/null
+
+echo "-- Audit: who accessed which patient's images"
+VU=$(body $F $V /api/me | py "d['username']")   # the viewer signed in at this point of the script
+views() { body $F $A "/api/admin/audit?user=$VU&action=$1&limit=1000" | py "len(d['entries'])"; }
+body $F $V "/api/studies/$SID/series" > /dev/null
+ok "opening a study is recorded with its patient and study" "$(body $F $A "/api/admin/audit?user=$VU&action=view_study&limit=1" | py "[(e['patient'], e['study']) for e in d['entries']]")" "[('P-001', '$UID_')]"
+N1=$(views view_study); body $F $V "/api/studies/$SID/series" > /dev/null
+ok "...once in a while (opening it again at once adds nothing)" "$(views view_study)" "$N1"
+body $F $V "/dicom-web/studies/$UID_/series" > /dev/null
+for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(views view_images)" != "0" ] && break; sleep 0.3; done
+ok "images read through the viewers' DICOMweb proxy are recorded (with the patient found from the UID)" "$(body $F $A "/api/admin/audit?user=$VU&action=view_images&limit=1" | py "[(e['patient'], e['study']) for e in d['entries']]")" "[('P-001', '$UID_')]"
+ok "searching by patient gives only that patient's entries" "$(body $F $A '/api/admin/audit?patient=P-001&limit=1000' | py "(len(d['entries']) > 0, {e['patient'] for e in d['entries']})")" "(True, {'P-001'})"
+ok "...and the actions there are, for the filter" "$(body $F $A '/api/admin/audit?limit=1' | py "'view_study' in d['actions'] and 'login' in d['actions']")" "True"
+ok "...dates: nothing in 2000" "$(body $F $A '/api/admin/audit?from=2000-01-01&to=2000-01-02' | py "len(d['entries'])")" "0"
+ok "...a malformed date is refused (400)" "$(code $F $A GET '/api/admin/audit?from=yesterday')" "400"
+ok "...pages: the next one starts after the last entry" "$(body $F $A '/api/admin/audit?limit=2' | py "d['next_before'] == d['entries'][-1]['id']")" "True"
+CSV=$(body $F $A '/api/admin/audit/export?patient=P-001')
+ok "export as CSV, with the same filters" "$(echo "$CSV" | head -1 | tr -d '\r')/$(echo "$CSV" | grep -c 'view_study')" "id,time (UTC),user,action,patient ID,study UID,details/$(views view_study)"
+has "...the export itself is in the audit log" "$(body $F $A '/api/admin/audit?action=audit_exported&limit=1')" "patient=P-001"
+ok "...administrators only (403)" "$(code $F $V GET /api/admin/audit/export)" "403"
+
+echo "-- Studies limited to some labels (per account and role)"
+S2=bbbbbbbb-cccccccc-dddddddd-eeeeeeee-ffffffff; UID2=1.2.826.0.1.3680043.8.498.2
+put $A '{"labels_enabled":true,"available_labels":[]}' > /dev/null
+body $F $A /api/studies/$SID/labels/vet-smith -X PUT > /dev/null; body $F $A /api/studies/$S2/labels/vet-smith -X DELETE > /dev/null
+ok "an account's labels must be valid label names (400)" "$(code $F $A POST /api/admin/users -H "$J" -d '{"username":"vetbad","password":"VetBadPass1234","permissions":["read"],"labels":["with space"]}')" "400"
+ok "...and at least one (400)" "$(code $F $A POST /api/admin/users -H "$J" -d '{"username":"vetbad","password":"VetBadPass1234","permissions":["read"],"labels":[]}')" "400"
+body $F $A /api/admin/users -X POST -H "$J" -d '{"username":"vet1","password":"VetOnePass123","permissions":["read","visualize","download","labels"],"labels":["vet-smith"]}' > /dev/null
+VET=$(login $F vet1 VetOnePass123); VETID=$(body $F $VET /api/me | py "d['id']")
+ok "the account carries its labels" "$(body $F $VET /api/me | py "d['labels']")" "['vet-smith']"
+ok "its search finds the study with its label" "$(body $F $VET /api/studies | py "len(d['items'])")" "1"
+ok "searching another label finds nothing" "$(body $F $VET '/api/studies?labels=urgent' | py "len(d['items'])")" "0"
+ok "...nor 'without labels'" "$(body $F $VET '/api/studies?no_labels=true' | py "len(d['items'])")" "0"
+ok "the series search is not offered (403)" "$(code $F $VET GET /api/series)" "403"
+ok "the study with its label opens" "$(code $F $VET GET /api/studies/$SID/series)" "200"
+ok "...its series and images too" "$(code $F $VET GET /api/series/$SER/instances)/$(code $F $VET GET /api/instances/a1/tags)" "200/200"
+ok "a study without its label does not exist for it (404)" "$(code $F $VET GET /api/studies/$S2/series)" "404"
+ok "...nor its download" "$(code $F $VET GET /api/studies/$S2/download)" "404"
+ok "...while an administrator opens it" "$(code $F $A GET /api/studies/$S2/series)" "200"
+ok "viewer proxy: its study is readable" "$(code $F $VET GET /dicom-web/studies/$UID_/series)" "200"
+ok "viewer proxy: another study is refused (403)" "$(code $F $VET GET /dicom-web/studies/$UID2/series)" "403"
+ok "viewer proxy: a series named without its study is refused (403)" "$(code $F $VET GET /dicom-web/series/1.2.3)" "403"
+ok "viewer proxy: a search without a study gives an empty list" "$(body $F $VET '/dicom-web/studies?PatientID=P-001')" "[]"
+ok "viewer proxy: WADO of another study is refused (403)" "$(code $F $VET GET "/wado?requestType=WADO&studyUID=$UID2&seriesUID=1.2.3&objectUID=3&contentType=image/jpeg")" "403"
+ok "Weasis opens its study, not another one (404)" "$(code $F $VET GET "/api/weasis/link?study_uid=$UID_")/$(code $F $VET GET "/api/weasis/link?study_uid=$UID2")" "200/404"
+ok "the labels offered are its own" "$(body $F $VET /api/labels | py "([l['name'] for l in d['labels']], d['restricted'])")" "(['vet-smith'], True)"
+ok "it cannot put other labels on (403)" "$(code $F $VET PUT /api/studies/$SID/labels/urgent)" "403"
+ok "the count of studies is of its own" "$(body $F $VET /api/stats | py "d['studies']")" "1"
+body $F $A /api/studies/$SID/labels/vet-smith -X DELETE > /dev/null
+ok "the label taken off: the study is gone for it at once (404)" "$(code $F $VET GET /api/studies/$SID/series)" "404"
+body $F $A /api/studies/$SID/labels/vet-smith -X PUT > /dev/null
+body $F $A /api/admin/users/$VETID -X PUT -H "$J" -d '{"labels":null}' > /dev/null
+ok "every study again once its labels are taken away" "$(code $F $VET GET /api/studies/$S2/series)/$(code $F $VET GET /api/series)" "200/200"
+ok "...written in the audit log" "$(body $F $A '/api/admin/audit?action=user_updated&limit=1' | py "'vet1' in d['entries'][0]['detail'] and 'labels=all' in d['entries'][0]['detail']")" "True"
+ROLES=$(body $F $A /api/admin/settings | py "json.dumps([dict(r, labels=['vet-smith']) if r['key']=='viewer' else r for r in d['settings']['roles']])")
+ok "a role can be limited to some labels" "$(put $A "{\"roles\":$ROLES}" | tail -1)" "200"
+body $F $A /api/admin/users -X POST -H "$J" -d '{"username":"vet2","password":"VetTwoPass123","permissions":["read","visualize"],"role":"viewer"}' > /dev/null
+VET2=$(login $F vet2 VetTwoPass123)
+ok "...and its new users are" "$(body $F $VET2 /api/me | py "d['labels']")/$(code $F $VET2 GET /api/studies/$S2/series)" "['vet-smith']/404"
+ROLES=$(body $F $A /api/admin/settings | py "json.dumps([dict(r, labels=None) for r in d['settings']['roles']])")
+put $A "{\"roles\":$ROLES}" > /dev/null
+ok "...the role opened again: its users see every study" "$(code $F $VET2 GET /api/studies/$S2/series)" "200"
+body $F $A /api/studies/$SID/labels/vet-smith -X DELETE > /dev/null
+
+echo "-- Notes on studies, quick dates, CSV export of the results"
+ok "no note on the study yet" "$(body $F $V /api/studies/$SID/notes | py "len(d['notes'])")" "0"
+N=$(body $F $V /api/studies/$SID/notes -X POST -H "$J" -d '{"text":"  owner called  "}')
+ok "a note is written (trimmed), with its author" "$(echo "$N" | py "(d['notes'][-1]['text'], d['notes'][-1]['author'])")" "('owner called', '$VU')"
+NID=$(echo "$N" | py "d['notes'][-1]['id']")
+ok "...changed: a new version, the old one kept as history" "$(body $F $V /api/studies/$SID/notes -X POST -H "$J" -d "{\"text\":\"owner called back\",\"replaces\":$NID}" | py "[(n['text'], n['replaced']) for n in d['notes']]")" "[('owner called', True), ('owner called back', False)]"
+NID2=$((NID+1))
+ok "...an old version cannot be changed again (404)" "$(code $F $V POST /api/studies/$SID/notes -H "$J" -d "{\"text\":\"x\",\"replaces\":$NID}")" "404"
+ok "another person cannot change or delete it (403)" "$(code $F $RD POST /api/studies/$SID/notes -H "$J" -d "{\"text\":\"x\",\"replaces\":$NID2}")/$(code $F $RD DELETE /api/studies/$SID/notes/$NID2)" "403/403"
+ok "an empty note is refused (400)" "$(code $F $V POST /api/studies/$SID/notes -H "$J" -d '{"text":"   "}')" "400"
+ok "...and one too long (400)" "$(code $F $V POST /api/studies/$SID/notes -H "$J" -d "{\"text\":\"$(printf 'x%.0s' $(seq 1 4001))\"}")" "400"
+ok "the search results show how many notes a study has" "$(body $F $V "/api/studies?study_uid=$UID_" | py "d['items'][0].get('notes')")" "1"
+has "the audit log names the patient" "$(body $F $A '/api/admin/audit?action=note_changed&limit=1')" "P-001"
+ok "its author deletes it: none left, the history stays" "$(body $F $V /api/studies/$SID/notes/$NID2 -X DELETE | py "(sum(1 for n in d['notes'] if not n['replaced'] and not n['deleted_at']), len(d['notes']))")" "(0, 2)"
+ok "a study the person may not see has no notes for them (404)" "$(code $F $V GET /api/studies/ffffffff-ffffffff-ffffffff-ffffffff-ffffffff/notes)" "404"
+put $A '{"study_notes":false}' > /dev/null
+ok "notes switched off (403)" "$(code $F $V GET /api/studies/$SID/notes)/$(body $F $V /api/me | py "d['features']['options']['notes']")" "403/False"
+put $A '{"study_notes":true}' > /dev/null
+CSV=$(body $F $A "/api/studies/export.csv?study_uid=$UID_")
+ok "search results as CSV: a header and one row per study" "$(echo "$CSV" | head -1 | tr -d '\r' | sed 's/^\xEF\xBB\xBF//')/$(echo "$CSV" | grep -c "$UID_")" "Patient name,Patient ID,Birth date,Sex,Study date,Study time,Description,Accession number,Modalities,Series,Images,Referring physician,Institution,Labels,Notes,Server,Study UID/1"
+has "...the patient is in it" "$CSV" "DOE JOHN,P-001"
+ok "...it needs the download permission (403)" "$(code $F $RD GET /api/studies/export.csv)" "403"
+has "...and is in the audit log, with the search" "$(body $F $A '/api/admin/audit?action=search_exported&limit=1')" "1 studies"
+put $A '{"search_csv_export":false}' > /dev/null
+ok "...switched off (403)" "$(code $F $A GET /api/studies/export.csv)" "403"
+put $A '{"search_csv_export":true}' > /dev/null
 
 echo "-- Settings > About"
 VERSION=$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)

@@ -50,6 +50,9 @@ pub struct StudySummary {
     /// (what "Open the copy on..." switches to).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<Copy>,
+    /// Search results only: how many notes the staff wrote on it (see `routes/notes.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<i64>,
 }
 
 /// One copy of a study found on several Orthanc servers.
@@ -112,6 +115,7 @@ impl StudySummary {
             server: crate::settings::MAIN_SERVER.to_string(),
             servers: Vec::new(),
             copies: Vec::new(),
+            notes: None,
         }
     }
 }
