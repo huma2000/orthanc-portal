@@ -260,15 +260,21 @@ pub fn retention_query(settings: &Settings, now: i64) -> Option<Value> {
     if settings.retention_years == 0 {
         return None;
     }
-    // Strictly before the cut-off day: "-YYYYMMDD" includes that day, so the day before.
+    // Strictly before the cut-off day ("A-B" includes B, so the day before). With a lower bound:
+    // Orthanc compares dates as text, and an open range "-B" would also take the studies whose
+    // date is empty.
     let cutoff = retention_cutoff(settings.retention_years, now);
-    let mut query = json!({ "Level": "Study", "Query": { "StudyDate": format!("-{}", day_before(&cutoff)) } });
+    let range = format!("{EARLIEST_DATE}-{}", day_before(&cutoff));
+    let mut query = json!({ "Level": "Study", "Query": { "StudyDate": range } });
     if !settings.retention_keep_label.is_empty() {
         query["Labels"] = json!([settings.retention_keep_label]);
         query["LabelsConstraint"] = json!("None");
     }
     Some(query)
 }
+
+/// The lower bound of the retention range: any real study date is after it.
+const EARLIEST_DATE: &str = "18000101";
 
 fn day_before(date: &str) -> String {
     let (y, m, d) = (
@@ -355,7 +361,7 @@ mod tests {
         assert!(retention_query(&settings, 0).is_none(), "off by default");
         settings.retention_years = 5;
         let q = retention_query(&settings, (days_from_civil(2026, 12) + 3) * 86_400).unwrap();
-        assert_eq!(q["Query"]["StudyDate"], "-20211203");
+        assert_eq!(q["Query"]["StudyDate"], "18000101-20211203", "never an open range: empty dates would match");
         assert_eq!(q["Labels"], json!(["keep"]));
         assert_eq!(q["LabelsConstraint"], "None");
         settings.retention_keep_label.clear();

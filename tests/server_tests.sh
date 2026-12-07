@@ -449,7 +449,7 @@ ok "the guest cookie is no staff session on the intranet" "$(curl -s -o /dev/nul
 ok "...nor for the intranet viewer proxy" "$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: share_session=$GC" $F/dicom-web/studies)" "401"
 
 echo "== what the guest sees: study, series, countdown, downloads left"
-ST=$(gbody $GC /api/share/$L1_TOKEN/study)
+ST_AT=$(date +%s); ST=$(gbody $GC /api/share/$L1_TOKEN/study)   # ST_AT: when it was asked
 ok "patient name" "$(echo "$ST" | py "d['patient']['name']")" "DOE^JOHN"
 ok "patient id" "$(echo "$ST" | py "d['patient']['id']")" "P-001"
 ok "study date and description" "$(echo "$ST" | py "d['study']['date']+' '+d['study']['description'][:8]")" "20240517 CT CHEST"
@@ -458,7 +458,7 @@ ok "two series, in series-number order, with their image counts" "$(echo "$ST" |
 # The counts come from Orthanc (NumberOfSeriesRelatedInstances), not from a list of every image's ID.
 ok "...read with one search for the study's series, without the image lists" "$(grep '"ParentStudy"' $WORK/find.log | tail -1 | py "(d['Level'], 'Children' in d['ResponseContent'], d['RequestedTags'])")" "('Series', False, ['NumberOfSeriesRelatedInstances'])"
 ok "series details: number, description, body part" "$(echo "$ST" | py "d['series'][0]['number']+' '+d['series'][0]['description']+' '+d['series'][0]['body_part']")" "2 Chest 1mm CHEST"
-ok "the server's clock is given, so the countdown does not depend on the guest's clock" "$(echo "$ST" | py "abs(d['now']-int(__import__('time').time())) < 5")" "True"
+ok "the server's clock is given, so the countdown does not depend on the guest's clock" "$(echo "$ST" | py "abs(d['now']-$ST_AT) < 5")" "True"
 ok "remaining time is about 48 hours" "$(echo "$ST" | py "172700 < d['expires_at']-d['now'] <= 172800")" "True"
 ok "downloads: 1 allowed, 0 used, 1 left" "$(echo "$ST" | py "str(d['downloads']['max'])+'/'+str(d['downloads']['used'])+'/'+str(d['downloads']['left'])")" "1/0/1"
 ok "the online viewer is available and points at this study" "$(echo "$ST" | py "str(d['viewer']['available'])+' '+d['viewer']['url']")" "True /ohif/viewer?StudyInstanceUIDs=$UID_"
@@ -957,7 +957,7 @@ ok "the label that spares studies must be a label (400)" "$(put $A '{"retention_
 ok "retention is off by default" "$(body $F $A /api/admin/retention | py "d['enabled']")/$(code $F $A POST /api/admin/retention/run)" "False/400"
 put $A '{"retention_years":1,"labels_enabled":true,"available_labels":[]}' > /dev/null
 ok "retention: what it would delete, before it does" "$(body $F $A /api/admin/retention | py "(d['years'], d['keep_label'], d['servers'][0]['count'], len(d['examples']) if 'examples' in d else len(d['servers'][0]['examples']))")" "(1, 'keep', 1, 1)"
-ok "...asked to Orthanc: older than the cut-off date, without the keep label" "$(grep '"StudyDate": "-' $WORK/find.log | tail -1 | py "(d['Query']['StudyDate'][:1], d['Labels'], d['LabelsConstraint'])")" "('-', ['keep'], 'None')"
+ok "...asked to Orthanc: dated before the cut-off (never an empty date), without the keep label" "$(grep '"StudyDate": "18000101-' $WORK/find.log | tail -1 | py "(d['Query']['StudyDate'][:9], d['Labels'], d['LabelsConstraint'])")" "('18000101-', ['keep'], 'None')"
 body $F $A /api/studies/$SID/labels/keep -X PUT > /dev/null
 ok "...a study with the keep label is spared" "$(body $F $A /api/admin/retention | py "d['servers'][0]['count']")" "0"
 body $F $A /api/studies/$SID/labels/keep -X DELETE > /dev/null
@@ -1050,6 +1050,7 @@ ok "...while an administrator opens it" "$(code $F $A GET /api/studies/$S2/serie
 ok "viewer proxy: its study is readable" "$(code $F $VET GET /dicom-web/studies/$UID_/series)" "200"
 ok "viewer proxy: another study is refused (403)" "$(code $F $VET GET /dicom-web/studies/$UID2/series)" "403"
 ok "viewer proxy: a series named without its study is refused (403)" "$(code $F $VET GET /dicom-web/series/1.2.3)" "403"
+ok "viewer proxy: a parameter name written in %-codes is refused (Orthanc would read another study)" "$(code $F $VET GET "/dicom-web/series?StudyInstanceUID=$UID_&%30020000D=$UID2")" "403"
 ok "viewer proxy: a search without a study gives an empty list" "$(body $F $VET '/dicom-web/studies?PatientID=P-001')" "[]"
 ok "viewer proxy: WADO of another study is refused (403)" "$(code $F $VET GET "/wado?requestType=WADO&studyUID=$UID2&seriesUID=1.2.3&objectUID=3&contentType=image/jpeg")" "403"
 ok "Weasis opens its study, not another one (404)" "$(code $F $VET GET "/api/weasis/link?study_uid=$UID_")/$(code $F $VET GET "/api/weasis/link?study_uid=$UID2")" "200/404"

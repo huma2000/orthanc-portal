@@ -97,7 +97,7 @@ pub fn is_whole_dicom_retrieval(path: &str) -> bool {
 /// `limit`...). A name written with %-escapes, `+` or other signs could mean one thing to these
 /// checks and another to Orthanc (`StudyInstance%55ID` is `StudyInstanceUID` once decoded, and
 /// would slip a second study past [`names_only_study`]), so a guest's query must not have any.
-fn plain_parameter_names(query: Option<&str>) -> bool {
+pub(crate) fn plain_parameter_names(query: Option<&str>) -> bool {
     query.unwrap_or_default().split('&').filter(|pair| !pair.is_empty()).all(|pair| {
         let name = pair.split_once('=').map_or(pair, |(name, _)| name);
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))

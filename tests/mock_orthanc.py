@@ -421,6 +421,11 @@ def extra_get(h, p, query):
     if m: return h._send(b"SCANNER1", "text/plain")
     m = re.match(r"^/series/([^/]+)/instances$", p)
     if m and m.group(1) in all_series(): return h._json(instances_of(all_series()[m.group(1)]))
+    m = re.match(r"^/series/([^/]+)/study$", p)
+    if m:
+        series = all_series().get(m.group(1))
+        study = all_studies().get(series["ParentStudy"]) if series else None
+        return h._json(with_labels(study)) if study else h._json({"error": "nf"}, 404)
     m = re.match(r"^/instances/([^/]+)/study$", p)
     if m:
         series = find_instance(m.group(1))

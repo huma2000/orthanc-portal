@@ -347,6 +347,11 @@ async fn confine(
     query: Option<&str>,
 ) -> AppResult<()> {
     let hidden = || AppError::Denied("Your account only sees the studies of some labels.".into());
+    // Parameter names as plain words: Orthanc decodes `%30020000D` into a filter this check
+    // would not see.
+    if !sharing::plain_parameter_names(query) {
+        return Err(hidden());
+    }
     let (uids, member) = match area {
         Area::Ohif => return Ok(()),
         Area::App(root) => return if root == "/wsi" { Err(hidden()) } else { Ok(()) },

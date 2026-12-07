@@ -218,23 +218,15 @@ pub async fn check(user: &User, orthanc: &OrthancClient, resource: &ResourceRef,
     if let Some(ok) = cached(&key, now) {
         return if ok { Ok(()) } else { Err(hidden()) };
     }
-    let study = match level {
-        Level::Study => resource.id.clone(),
-        Level::Series => orthanc.get_json(&format!("/series/{}", resource.id)).await?["ParentStudy"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        Level::Instance => orthanc.get_json(&format!("/instances/{}/study", resource.id)).await?["ID"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
+    // The labels of the study: its own list, or those of the parent study of a series or an
+    // image (Orthanc gives them with the study: one small request, never the list of images).
+    let labels = match level {
+        Level::Study => orthanc.get_json(&format!("/studies/{}/labels", resource.id)).await?,
+        Level::Series => orthanc.get_json(&format!("/series/{}/study", resource.id)).await?["Labels"].take(),
+        Level::Instance => orthanc.get_json(&format!("/instances/{}/study", resource.id)).await?["Labels"].take(),
     };
-    let ok = if crate::util::is_valid_orthanc_id(&study) {
-        let labels = orthanc.get_json(&format!("/studies/{study}/labels")).await?;
-        labels.as_array().is_some_and(|l| l.iter().filter_map(Value::as_str).any(|l| allowed.iter().any(|a| a == l)))
-    } else {
-        false
-    };
+    let ok =
+        labels.as_array().is_some_and(|l| l.iter().filter_map(Value::as_str).any(|l| allowed.iter().any(|a| a == l)));
     remember(key, ok, now);
     if ok {
         Ok(())
