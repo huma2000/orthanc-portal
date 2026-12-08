@@ -335,6 +335,7 @@ PATIENT_ID = "77777777-66666666-55555555-44444444-33333333"   # the patient of S
 ANON = {}       # anonymized copies made by POST /studies/{id}/anonymize without "Asynchronous": id -> study
 OAUTH = []      # token requests received by /__mock/oauth/token (Microsoft 365 email tests)
 CHANGES = []    # Orthanc's list of changes (GET /changes); the tests add to it (POST /__mock/change)
+UPDATER = {"mode": "nothing"}   # the fake updater service (POST /__mock/updater-mode)
 GITHUB = {"status": 200, "release": {"tag_name": "v0.0.1", "name": "Old", "html_url": "https://github.com/huma2000/orthanc-portal/releases/tag/v0.0.1",
                                      "published_at": "2020-01-01T00:00:00Z", "body": "", "draft": False, "prerelease": False}}
 
@@ -710,6 +711,16 @@ class H(BaseHTTPRequestHandler):
         body = self._body()
         if self.path == "/__mock/github":   # test control: the release the fake GitHub publishes, or its HTTP status
             GITHUB.update(json.loads(body)); return self._json(GITHUB)
+        if self.path == "/__mock/updater-mode":   # test control: how the fake updater (Watchtower) answers
+            UPDATER["mode"] = json.loads(body)["mode"]; return self._json(UPDATER)
+        if self.path.startswith("/__mock/updater/v1/update"):   # stands in for the updater service's "update"
+            log("updater", {"auth": self.headers.get("Authorization", ""), "query": self.path.split("?", 1)[1] if "?" in self.path else ""})
+            if self.headers.get("Authorization") != "Bearer tok-123" or UPDATER["mode"] == "refuse":
+                return self._json({"error": "unauthorized"}, 401)
+            updated = 1 if UPDATER["mode"] == "updated" else 0
+            skipped = 1 if UPDATER["mode"] == "skipped" else 0   # found, but its container cannot be recreated
+            return self._json({"summary": {"scanned": 1 - skipped, "updated": updated, "failed": 0, "restarted": updated, "skipped": skipped},
+                               "timing": {"duration_ms": 5}, "api_version": "v1"})
         if self.path == "/__mock/auth":   # test control, not part of Orthanc: switches the protection mode
             MODE["auth"] = json.loads(body)["mode"]; return self._json({"mode": MODE["auth"]})
         if self.path == "/__mock/change":   # test control: Orthanc records a change (e.g. a study became stable)

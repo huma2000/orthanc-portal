@@ -56,4 +56,13 @@ pub struct AppState {
     /// `LISTENERS_FROM_ENV`: the listening addresses are fixed by the environment
     /// (Docker) and the Settings screen must not change them.
     pub listeners_from_env: bool,
+    /// Stops the whole program, like Ctrl+C (used to restart after an update, see `selfupdate.rs`).
+    pub stopper: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl AppState {
+    /// Asks the program to stop: the listeners finish their requests, then `main` returns.
+    pub fn stop(&self) {
+        let _ = self.stopper.send(true);
+    }
 }

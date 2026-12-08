@@ -301,6 +301,16 @@ pub async fn check_updates(State(state): State<AppState>, AuthUser(admin): AuthU
     Ok(Json(crate::updates::check(&state).await))
 }
 
+/// `POST /api/admin/updates/install`: "Update now", installs the newer release (see `selfupdate.rs`).
+/// Answers at once with the page's status; the work goes on in the background.
+pub async fn install_update(State(state): State<AppState>, AuthUser(admin): AuthUser) -> AppResult<Json<Value>> {
+    admin.require(Permission::Admin)?;
+    let release = crate::updates::newer_latest(&state)
+        .ok_or_else(|| AppError::BadRequest("No newer version is known: press Check now first.".into()))?;
+    crate::selfupdate::start(&state, &admin.username, release).map_err(AppError::BadRequest)?;
+    Ok(Json(crate::updates::status_json(&state)))
+}
+
 // ----------------------------------------------------------- test connection
 
 /// Optional values to try. Anything omitted falls back to the SAVED setting, so

@@ -850,6 +850,8 @@ async function newLink(admin, body) {
     check("Settings > General: the version, the newer one and how to update THIS installation (built from source here)",
       !!panel && /A newer version is published: 99\.0\.0/.test(panel.textContent) && /Built from the source code/.test(panel.textContent)
       && u.$$(".update-steps code").map((c) => c.textContent).some((t) => t.startsWith("cargo build")), panel && panel.textContent.slice(0, 300));
+    check("...no Update now button where it cannot work (built from source), and the reason",
+      !u.button(panel, "Update now to 99.0.0") && /update it with the steps below/.test(panel.querySelector(".update-now").textContent));
     u.click(u.button(u.$(".update-notice") || u.$("main"), "Hide")); await sleep(200);
     check("...the notice can be hidden for that version", !u.$(".update-notice"));
     const v = await makeDom(STAFF); await v.login("reader", "ReaderPass123");

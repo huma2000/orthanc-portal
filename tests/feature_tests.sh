@@ -605,6 +605,48 @@ ok "GitHub refusing: said, and the release found before is kept" "$(body $F $A /
 curl -s -X POST -d '{"status":200,"release":{"tag_name":"v0.0.1","name":"Old","html_url":"https://x","published_at":"","body":""}}' http://127.0.0.1:18042/__mock/github > /dev/null
 ok "an older release: nothing to tell" "$(body $F $A /api/admin/updates/check -X POST | py "d['newer']")/$(body $F $A /api/me | py "'update' in d['features']")" "False/False"
 
+echo "== Update now"
+curl -s -X POST -d '{"status":200,"release":{"tag_name":"v99.1.0","name":"V","html_url":"https://github.com/huma2000/orthanc-portal/releases/tag/v99.1.0","published_at":"2030-01-01T00:00:00Z","body":"x","draft":false,"prerelease":false}}' http://127.0.0.1:18042/__mock/github > /dev/null
+body $F $A /api/admin/updates/check -X POST > /dev/null
+ok "built from source: not offered, and said why" "$(body $F $A /api/admin/updates | py "(d['install_now']['available'], d['install_now']['reason'])")" "(False, 'source')"
+ok "...asking anyway is refused (400)" "$(code $F $A POST /api/admin/updates/install)" "400"
+ok "...and other accounts cannot ask (403)" "$(code $F $V POST /api/admin/updates/install)" "403"
+# The same portal, now as a Docker installation with the updater service (the fake one).
+portal_stop
+portal_start UPDATER_URL=http://127.0.0.1:18042/__mock/updater UPDATER_TOKEN=tok-123
+A=$(login $F admin SuperSecret123)
+body $F $A /api/admin/updates/check -X POST > /dev/null
+ok "with the updater service: Update now is offered (docker)" "$(body $F $A /api/admin/updates | py "(d['install_now']['available'], d['install_now']['how'])")" "(True, 'docker')"
+# wait_update -> the state of the last Update now, once it is no longer running
+wait_update() { for _ in $(seq 1 40); do S=$(body $F $A /api/admin/updates | py "(d['install_now'].get('last') or {}).get('state')"); [ "$S" != "running" ] && break; sleep 0.25; done; echo "$S"; }
+curl -s -X POST -d '{"mode":"nothing"}' http://127.0.0.1:18042/__mock/updater-mode > /dev/null
+ok "Update now asks the updater (the answer at once: running)" "$(body $F $A /api/admin/updates/install -X POST | py "(d['install_now']['last']['state'], d['install_now']['last']['how'])")" "('running', 'docker')"
+ok "...no newer image published yet: said" "$(wait_update)" "nothing"
+ok "...with its token, for the portal's image only" "$(tail -1 "$WORK/updater.log" | py "(d['auth'], d['query'])")" "('Bearer tok-123', 'image=ghcr%2Eio%2Fhuma2000%2Forthanc%2Dportal')"
+has "...the reason is shown" "$(body $F $A /api/admin/updates | py "d['install_now']['last']['message']")" "no newer image"
+has "...and written in the audit log" "$(body $F $A '/api/admin/audit?limit=5')" "update_started"
+curl -s -X POST -d '{"mode":"refuse"}' http://127.0.0.1:18042/__mock/updater-mode > /dev/null
+body $F $A /api/admin/updates/install -X POST > /dev/null
+ok "a wrong token: the updater refuses, and the page says which setting" "$(wait_update)/$(body $F $A /api/admin/updates | py "'UPDATER_TOKEN' in d['install_now']['last']['message']")" "failed/True"
+has "...written in the audit log" "$(body $F $A '/api/admin/audit?limit=5')" "update_failed"
+curl -s -X POST -d '{"mode":"skipped"}' http://127.0.0.1:18042/__mock/updater-mode > /dev/null
+body $F $A /api/admin/updates/install -X POST > /dev/null
+ok "the updater found the portal but could not recreate it: failed, see its log" "$(wait_update)/$(body $F $A /api/admin/updates | py "'docker compose logs updater' in d['install_now']['last']['message']")" "failed/True"
+curl -s -X POST -d '{"mode":"updated"}' http://127.0.0.1:18042/__mock/updater-mode > /dev/null
+body $F $A /api/admin/updates/install -X POST > /dev/null
+ok "updated: the portal waits to be restarted by the updater" "$(wait_update)" "restarting"
+ok "...meanwhile a second Update now is refused (400)" "$(code $F $A POST /api/admin/updates/install)" "400"
+portal_stop
+# The portal starts with another version than last time (as after any update): written once.
+sql "UPDATE settings SET value = '0.9.0' WHERE key = 'value:running_version'"
+portal_start
+A=$(login $F admin SuperSecret123)
+ok "started with a new version: 'updated' in the audit log" "$(body $F $A '/api/admin/audit?limit=5' | py "[e['detail'].split(' -> ')[0] for e in d['entries'] if e['action'] == 'updated']")" "['0.9.0']"
+portal_stop
+portal_start
+A=$(login $F admin SuperSecret123)
+ok "...and only once" "$(body $F $A '/api/admin/audit?limit=10' | py "sum(e['action'] == 'updated' for e in d['entries'])")" "1"
+
 echo; echo "RESULT: $PASS passed, $FAIL failed$([ "$SKIP" -gt 0 ] && echo ", $SKIP skipped")"
 stack_stop
 [ "$FAIL" -eq 0 ]

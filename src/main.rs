@@ -66,6 +66,7 @@ mod orthanc;
 mod permissions;
 mod recycle;
 mod routes;
+mod selfupdate;
 mod server;
 mod servers;
 mod settings;
@@ -128,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 4. Shared state, used by both listeners (which differ only in the routes they serve).
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop_tx = Arc::new(stop_tx);
     let mut stop_wait = stop_rx.clone();
     let listeners = ListenerManager::new(stop_rx);
     let orthanc = OrthancClient::new(&settings)?;
@@ -150,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
         branding,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         listeners_from_env: boot.listeners_from_env,
+        stopper: stop_tx.clone(),
     };
 
     // Compute the throw-away password hash used for unknown user names now, so the very first
@@ -228,6 +231,8 @@ async fn main() -> anyhow::Result<()> {
     //    still reach the Settings screen and fix it.
     let mut effective = settings.clone();
     effective.remote_enabled = false;
+    // Started by "Update now" on the Windows program: the old process is still freeing the port.
+    selfupdate::after_update(&state, &effective.bind_addr).await;
     if let Err(e) = listeners.apply(&state, &effective).await {
         if effective.bind_addr == seed.bind_addr {
             return Err(anyhow!(
@@ -258,6 +263,11 @@ async fn main() -> anyhow::Result<()> {
     let _ = stop_wait.wait_for(|stopping| *stopping).await;
     listeners.shutdown().await;
     tracing::info!("Shut down cleanly");
+    // A Windows service stopped to finish an update: its exit code asks the service manager to start it again.
+    let code = selfupdate::exit_code();
+    if code != 0 {
+        std::process::exit(code);
+    }
     Ok(())
 }
 

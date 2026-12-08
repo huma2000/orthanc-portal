@@ -271,6 +271,7 @@ fn staff_router(state: AppState) -> Router {
         .route("/admin/cd-viewer", get(settings::cd_viewer_status))
         .route("/admin/cd-viewer/download", post(settings::cd_viewer_download))
         .route("/admin/updates/check", post(settings::check_updates))
+        .route("/admin/updates/install", post(settings::install_update))
         .route("/admin/email/test", post(settings::test_email))
         .route("/admin/nodes", get(settings::list_nodes))
         .route("/admin/nodes/{alias}", put(settings::put_node).delete(settings::delete_node))

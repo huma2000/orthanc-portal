@@ -56,14 +56,23 @@ services:
 
   # ---- The portal (this project) --------------------------------------
   portal:
-    build:
-      context: ..            # project root (Dockerfile + src + static)
+    # The ready-made image of the releases. PORTAL_VERSION (.env): "1" = the newest 1.x (what
+    # the updater follows), or an exact version ("1.1.0") to stay on it.
+    image: ghcr.io/huma2000/orthanc-portal:${PORTAL_VERSION:-1}
+    # To build the image from this copy of the source code instead (development, or no access to
+    # ghcr.io): uncomment these two lines, then  docker compose up -d --build
+    # build:
+    #   context: ..
     restart: unless-stopped
     depends_on:
       - orthanc
     environment:
       # Where this compose file is: the update instructions (Settings > General) name it.
       PORTAL_COMPOSE_DIR: deploy
+      # "Update now" (Settings > General > New versions) asks the updater service (below).
+      UPDATER_URL: http://updater:8080
+      UPDATER_TOKEN: ${UPDATER_TOKEN:-}
+      PORTAL_IMAGE: ghcr.io/huma2000/orthanc-portal
       # INITIAL values only: after the first start, change them from the web
       # interface (sign in as admin > Settings). The saved values then win.
       ORTHANC_URL: http://orthanc:8042          # "orthanc" = service name above
@@ -99,6 +108,12 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # The updater (below) updates this container, and only this one.
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+    networks:
+      - default
+      - updater
 
   # ---- Cloudflare Tunnel (internet access, no open inbound port) --------
   cloudflared:
@@ -112,6 +127,36 @@ services:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?Set TUNNEL_TOKEN in the .env file (Cloudflare Zero Trust > Networks > Tunnels). For intranet only, remove the cloudflared service from this file}
     depends_on:
       - portal
+
+  # ---- Automatic updates (optional) ------------------------------------
+  # Off until started with its profile:   docker compose --profile autoupdate up -d
+  # Needs UPDATER_TOKEN in the .env file (a long random secret). It updates ONLY the portal (the
+  # label on it above): every night at AUTO_UPDATE_SCHEDULE, and when an administrator presses
+  # "Update now" in the portal (Settings > General > New versions). It is a Watchtower (maintained
+  # fork); it is the only container with Docker's socket, publishes no port, and shares a network
+  # with the portal only. README: "Automatic updates".
+  updater:
+    image: nickfedor/watchtower:latest
+    profiles: ["autoupdate"]
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WATCHTOWER_LABEL_ENABLE: "true"                 # only containers labelled for it (the portal)
+      WATCHTOWER_CLEANUP: "true"                      # removes the old image after an update
+      WATCHTOWER_SCHEDULE: ${AUTO_UPDATE_SCHEDULE:-0 0 4 * * *}   # seconds minutes hours...: 04:00
+      WATCHTOWER_HTTP_API_PERIODIC_POLLS: ${AUTO_UPDATE_NIGHTLY:-true}   # false = only "Update now"
+      WATCHTOWER_HTTP_API_ENDPOINTS: update           # the "Update now" button
+      WATCHTOWER_HTTP_API_TOKEN: ${UPDATER_TOKEN:-}
+      TZ: ${TZ:-UTC}                                  # the time zone of the schedule
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    networks:
+      - updater
+
+networks:
+  # The portal and the updater only: nothing else can reach the updater.
+  updater: {}
 
 volumes:
   orthanc-db:

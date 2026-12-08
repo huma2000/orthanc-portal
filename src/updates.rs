@@ -3,7 +3,8 @@
 //! **Is there a newer version of the portal?** Once a day (and when an administrator presses
 //! *Check now*), the portal asks GitHub for the latest release of its repository and compares its
 //! version with its own. It only tells: administrators see a notice and the release's page;
-//! installing the update stays their decision (a new release file, or `docker compose pull`).
+//! installing the update stays their decision (the steps for this installation, or **Update now**:
+//! see `selfupdate.rs`).
 //!
 //! * Off with *Settings > General > Check for new versions* (`update_check`), for sites that must
 //!   not reach the internet. A manual *Check now* still works.
@@ -111,7 +112,12 @@ fn release_from(v: &Value) -> Result<Release, String> {
         format!("https://github.com/{REPOSITORY}/releases")
     };
     let notes: String = text("body").chars().take(4000).collect();
-    // Only files served by https (never another kind of link).
+    // Only files served by https (never another kind of link), or from the mirror the tests and
+    // some sites use (`UPDATE_DOWNLOAD_PREFIX`, see `selfupdate.rs`).
+    let mirror = std::env::var("UPDATE_DOWNLOAD_PREFIX")
+        .ok()
+        .filter(|p| p.starts_with("https://") || p.starts_with("http://"));
+    let allowed = |url: &str| url.starts_with("https://") || mirror.as_deref().is_some_and(|m| url.starts_with(m));
     let assets = v["assets"]
         .as_array()
         .map(|list| {
@@ -119,7 +125,7 @@ fn release_from(v: &Value) -> Result<Release, String> {
                 .filter_map(|a| {
                     let url = a["browser_download_url"].as_str()?.to_string();
                     let name = a["name"].as_str()?.chars().filter(|c| !c.is_control()).take(120).collect::<String>();
-                    url.starts_with("https://").then_some(Asset { name, url })
+                    allowed(&url).then_some(Asset { name, url })
                 })
                 .take(20)
                 .collect()
@@ -204,6 +210,7 @@ pub fn status_json(state: &AppState) -> Value {
     let install = this_install();
     let steps = instructions(&install, status.latest.as_ref());
     json!({
+        "install_now": crate::selfupdate::status(&install),
         "install": install,
         "instructions": steps,
         "current": CURRENT,
@@ -214,6 +221,11 @@ pub fn status_json(state: &AppState) -> Value {
         "error": status.error,
         "releases": format!("https://github.com/{REPOSITORY}/releases"),
     })
+}
+
+/// The latest release, when it is newer than this version ("Update now" installs it).
+pub fn newer_latest(state: &AppState) -> Option<Release> {
+    last_status(state).latest.filter(|r| is_newer(&r.tag, CURRENT))
 }
 
 /// The newer release, if there is one (for the administrators' notice): `{ version, url }`.
@@ -389,12 +401,14 @@ pub fn instructions(install: &Install, release: Option<&Release>) -> Vec<Step> {
                 ));
             }
             steps.extend([
-                step(format!("Get {version}:"), Some("git pull".into())),
-                step(
-                    "Rebuild the portal's image and restart it (the image is built from the source code: docker compose pull does not update it):",
-                    Some("docker compose up -d --build".into()),
-                ),
+                step("Get the latest compose files:", Some("git pull".into())),
+                step(format!("Download the portal's image of {version}:"), Some("docker compose pull portal".into())),
+                step("Restart the portal with it:", Some("docker compose up -d".into())),
                 step("Check that it started (healthy):", Some("docker compose ps".into())),
+                step(
+                    "Easier: start the updater service once (docker compose --profile autoupdate up -d, with UPDATER_TOKEN in the .env file). It installs new versions every night, and the Update now button works.",
+                    None,
+                ),
                 step("Users, settings, links and studies are kept: they are in the Docker volumes, not in the image.", None),
             ]);
             steps
@@ -524,7 +538,8 @@ mod tests {
             [
                 "cd <folder of the source code>/deploy/existing-orthanc",
                 "git pull",
-                "docker compose up -d --build",
+                "docker compose pull portal",
+                "docker compose up -d",
                 "docker compose ps"
             ]
         );

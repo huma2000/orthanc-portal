@@ -4692,11 +4692,88 @@ function buildUpdatePanel() {
         try { paint(await api("POST", "/api/admin/updates/check")); } catch (e) { toastError(e); check.disabled = false; }
       },
     }, "Check now");
+    const installNow = updateNowPart(u, latest, paint);
+    if (installNow) lines.splice(lines.length - 1, 0, installNow);
     box.replaceChildren(...lines, h("div", { class: "filter-actions" }, check,
       h("a", { class: "btn", href: u.releases, target: "_blank", rel: "noopener noreferrer" }, "All releases")));
   };
   api("GET", "/api/admin/updates").then(paint).catch((e) => box.replaceChildren(h("div", { class: "form-error" }, e.message)));
   return box;
+}
+
+/**
+ * "Update now" (part of the New versions panel): installs the newer release from here, through the
+ * updater service of the compose files (Docker) or by replacing the Windows program (see
+ * src/selfupdate.rs). While it runs the page follows it; when the portal has restarted, the page reloads.
+ */
+function updateNowPart(u, latest, paint) {
+  const now = u.install_now || {};
+  const last = now.last || null;
+  if (!u.newer && !(last && last.state)) return null;
+  const parts = [];
+  if (last && last.state === "running") {
+    parts.push(h("div", { class: "update-running" }, h("b", null, t("Installing version {version}...", { version: (last.version || "").replace(/^v/i, "") })),
+      " ", last.how === "docker"
+        ? lookup("The updater downloads the new image, then restarts the portal: a minute or two.")
+        : lookup("The new program is downloaded and checked, then the portal restarts.")));
+    followUpdate(paint);
+  } else if (last && last.state === "restarting") {
+    parts.push(h("div", { class: "update-running" }, h("b", null, "The portal is restarting with the new version..."), " ",
+      lookup("This page reloads by itself; sign in again.")));
+    followUpdate(paint);
+  } else if (last && ["failed", "nothing"].includes(last.state)) {
+    parts.push(h("div", { class: "form-error" }, translateMessage(last.message || "")));
+  }
+  if (!u.newer) return parts.length ? h("div", { class: "update-now" }, ...parts) : null;
+  if (now.available) {
+    if (!(last && ["running", "restarting"].includes(last.state))) {
+      const button = h("button", {
+        class: "btn primary", type: "button",
+        onclick: () => formDialog(t("Update to version {version} now?", { version: latest }),
+          now.how === "docker"
+            ? lookup("The updater service downloads the portal's new image and restarts the portal with it. Everyone is signed out; users, settings, links and studies are kept.")
+            : lookup("The portal downloads the new program from GitHub, checks it against its SHA-256, puts it in place of this one and restarts. Everyone is signed out; users, settings, links and studies are kept."),
+          null, t("Update to {version}", { version: latest }), async () => {
+            paint(await api("POST", "/api/admin/updates/install"));
+          }),
+      }, t("Update now to {version}", { version: latest }));
+      parts.push(h("div", null, button));
+    }
+  } else {
+    const why = {
+      no_updater: "To update from here, start the updater service of the compose file (in its folder): docker compose --profile autoupdate up -d. It needs UPDATER_TOKEN in the .env file (README: Automatic updates).",
+      source: "Built from the source code: update it with the steps below.",
+    }[now.reason] || "This installation is updated with the steps below.";
+    parts.push(h("div", { class: "muted" }, lookup(why)));
+  }
+  return h("div", { class: "update-now" }, ...parts);
+}
+
+/** Follows an update being installed: asks every few seconds; once the portal has restarted, reloads. */
+let followingUpdate = false;
+function followUpdate(paint) {
+  if (followingUpdate) return;
+  followingUpdate = true;
+  const started = Date.now();
+  let wentAway = false;
+  const tick = async () => {
+    if (Date.now() - started > 15 * 60 * 1000) { followingUpdate = false; toast("The portal did not restart: see the Update now message, or the log.", "error"); return; }
+    try {
+      const r = await fetch("/api/admin/updates", { headers: { "X-Requested-With": "portal" }, credentials: "same-origin" });
+      if (r.status === 401) wentAway = true; // a new process: every session ended with the old one
+      else if (r.ok && !wentAway) {
+        const u = await r.json();
+        const last = (u.install_now || {}).last;
+        if (!last || !["running", "restarting"].includes(last.state)) { followingUpdate = false; paint(u); return; }
+      }
+    } catch { wentAway = true; } // the portal is stopped for the moment
+    if (wentAway) {
+      // Back? Then reload (the sign-in page, then the new version).
+      try { if ((await fetch("/api/public", { credentials: "same-origin" })).ok) { location.reload(); return; } } catch { /* not yet */ }
+    }
+    setTimeout(tick, 3000);
+  };
+  setTimeout(tick, 3000);
 }
 
 /* ---- Pages that show one Orthanc server at a time (Jobs, System, DICOM nodes, worklists, query /

@@ -153,8 +153,9 @@ the section in brackets has the details.
 * One executable (web UI built in, SQLite), or Docker Compose with or without a bundled Orthanc, and a
   Cloudflare Tunnel for the internet side.
 * **New versions** *(switch)*: once a day the portal asks GitHub for its latest release; administrators are told,
-  with the steps to update **this** installation (Docker, built from source, or the Windows program). Nothing is
-  installed by itself.
+  with the steps to update **this** installation (Docker, built from source, or the Windows program), and an
+  **Update now** button (Docker with the updater service, and the Windows program).
+* **Automatic updates** (Docker, optional): a small updater service installs each new release at night.
 
 ---
 
@@ -218,7 +219,7 @@ the network). `deploy/existing-orthanc/` starts the **portal and the Cloudflare 
 ```bash
 cd deploy/existing-orthanc
 cp .env.example .env            # edit it: ORTHANC_URL and TUNNEL_TOKEN
-docker compose up -d --build
+docker compose up -d
 docker compose logs portal      # prints the first administrator's password if ADMIN_PASSWORD was left empty
 ```
 
@@ -246,9 +247,12 @@ Things to know:
   in the browser (*Settings*). Editing `.env` later does not change a portal that already started; start once
   with `RESET_SETTINGS=true` if you want to go back to the values of the file. The ports are the exception:
   they are applied on every start and are read-only in *Settings > Network*.
-* The image rebuilds quickly after code changes (third-party crates are cached in their own Docker layer) and
-  reports `healthy` / `unhealthy` through a built-in health check of the intranet port.
-* Updating: `git pull`, then `docker compose up -d --build` again. Users and settings are kept.
+* The portal's ready-made image is downloaded from GitHub's registry (`ghcr.io/huma2000/orthanc-portal`, one
+  for each release; `PORTAL_VERSION` in `.env` chooses it). It reports `healthy` / `unhealthy` through a
+  built-in health check of the intranet port. To build it from the source instead, uncomment the `build:` lines
+  of the compose file and use `docker compose up -d --build`.
+* Updating: by itself with the updater service (see [Automatic updates](#automatic-updates-docker)), or
+  `git pull`, `docker compose pull portal` and `docker compose up -d`. Users and settings are kept.
 
 ### Option B: Docker Compose, everything (Orthanc + portal + Cloudflare)
 
@@ -262,7 +266,7 @@ cp .env.example .env
 #      ORTHANC_PORTAL_PASSWORD=<a long random password: Orthanc and the portal both read it from here>
 #      TUNNEL_TOKEN=<Cloudflare tunnel token, see section 10>
 #      ADMIN_PASSWORD=<first portal administrator password, at least 10 characters (or empty: printed in the log)>
-docker compose up -d --build
+docker compose up -d
 ```
 
 What the Orthanc is already set up with (`deploy/orthanc.json`, official `jodogne/orthanc-plugins` image):
@@ -274,7 +278,8 @@ published for your scanners (`DICOM_PORT` in `.env`; remove that line if nothing
 up**). Pin a version tag in the compose file instead of `latest` for production.
 
 Then follow steps 3 and 4 of option A (public hostname `portal:8081`, public address in the portal, **Test
-connection**). Updating the portal: `git pull` and `docker compose up -d --build`.
+connection**). Updating the portal: see [Automatic updates](#automatic-updates-docker), or `git pull`,
+`docker compose pull portal` and `docker compose up -d`.
 
 ### Option C: bare metal, the executable (you already have an Orthanc)
 
@@ -388,19 +393,54 @@ only*, a search box, *Refresh* and *Download the file*. Only plain log-file name
 Once a day the portal asks GitHub's public list of releases (`huma2000/orthanc-portal`) whether a newer version
 is published; nothing about the installation is sent. **Administrators** then see a notice on every page (it can
 be hidden for that version), and *Settings > General > New versions* shows this version, the latest one, its
-notes and **how to update this very installation**, step by step, with the commands to copy. **Nothing is
-installed by itself.** The portal works out how it was installed:
+notes and **how to update this very installation**, step by step, with the commands to copy, and **Update
+now** where the portal can install it itself (below). The portal works out how it was installed:
 
 | Installed | How it knows | The steps it gives |
 |---|---|---|
-| **Docker Compose** (options A and B) | the image says so (`PORTAL_INSTALL=docker`), and each compose file names its folder (`PORTAL_COMPOSE_DIR`) | `cd <source>/<that folder>`, `git pull`, `docker compose up -d --build` (the image is built from the source: `docker compose pull` would not update it), `docker compose ps` |
+| **Docker Compose** (options A and B) | the image says so (`PORTAL_INSTALL=docker`), and each compose file names its folder (`PORTAL_COMPOSE_DIR`) | `cd <source>/<that folder>`, `git pull`, `docker compose pull portal`, `docker compose up -d`, `docker compose ps` |
 | **Built from the source** (option C) | the program runs from a cargo build folder (`target/release`, `target/debug`...) | `cd <source folder>`, `git pull`, `cargo build --release` (`cargo build` for a debug build), then restart (`systemctl restart` when it runs as a systemd service) |
 | **A program file from a release** | anything else | download the zip for this operating system, check its SHA-256, stop the portal, replace the program, start it again; when the release has no program for this system, build it from the source |
 
 Users, settings, links and studies are always kept (database, Docker volumes, Orthanc). Untick *Check for new
 versions once a day* where the portal must not reach the internet; **Check now** still works.
 `UPDATE_CHECK_URL` replaces GitHub's address (a mirror; the tests point it at their fake server). API:
-`GET /api/admin/updates`, `POST /api/admin/updates/check` (administrators).
+`GET /api/admin/updates`, `POST /api/admin/updates/check`, `POST /api/admin/updates/install` (administrators).
+
+**Update now** installs the newer release from the portal, after a confirmation. Everyone is signed out while
+the portal restarts (a minute or two); the page reloads by itself. Each attempt is in the audit log
+(`update_started`, then `updated` or `update_failed`); the portal also writes `updated` whenever it starts
+with a new version, however it was updated.
+
+| Installed | What Update now does |
+|---|---|
+| **Docker Compose with the updater service** | asks the updater (below) to download the portal's new image and recreate its container. The portal itself never touches Docker |
+| **The Windows program** (`orthanc-portal.exe` from a release) | downloads the release's zip from GitHub, checks it against the release's `.sha256` file, puts the new program in place of the running one (the old one is kept as `orthanc-portal.exe.old` until the next start) and restarts: started from a window, the new version starts in the same window; run as a **Windows service** (NSSM, WinSW...), the portal stops with exit code 3 and the service manager must start it again (its default for NSSM; for WinSW: `<onfailure action="restart"/>`). The account running it must be allowed to change the program's folder |
+| Docker without the updater, built from the source, other systems | not offered: the steps above |
+
+### Automatic updates (Docker)
+
+Each release publishes the portal's image on GitHub's registry: `ghcr.io/huma2000/orthanc-portal:<version>`,
+`:<major>.<minor>`, `:<major>` and `:latest` (`.github/workflows/docker-image.yml`). The compose files use
+`:${PORTAL_VERSION}`, `1` by default: the newest 1.x version.
+
+The compose files also have an **optional updater service** (a [Watchtower](https://github.com/nicholas-fedor/watchtower),
+maintained fork). It is off until you start it:
+
+```bash
+# in the folder of your compose file; in .env:  UPDATER_TOKEN=<the output of: openssl rand -hex 32>
+docker compose --profile autoupdate up -d
+```
+
+* Every night (`AUTO_UPDATE_SCHEDULE`, 04:00 by default, in the time zone `TZ`) it checks whether a newer
+  image of the portal's `PORTAL_VERSION` is published, and if so downloads it and recreates the portal's
+  container with it (same settings, same volumes). `AUTO_UPDATE_NIGHTLY=false`: only when asked.
+* **Update now** in the portal asks it to do the same at once.
+* It only touches the containers labelled for it: the portal. Orthanc and cloudflared are never updated by it.
+* It is the only container with Docker's socket (which gives full control of Docker). It publishes no port, its
+  only network is shared with the portal alone, and it answers only requests that carry `UPDATER_TOKEN`.
+* An exact `PORTAL_VERSION` (`1.1.0`) keeps the portal on that version: the updater then has nothing to do.
+* Without the updater, update by hand: `docker compose pull portal` and `docker compose up -d`.
 
 ### Languages: English and Spanish
 

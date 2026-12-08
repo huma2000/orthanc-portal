@@ -398,7 +398,7 @@ mod common_tags_tests {
         let mut keys: Vec<&String> = common.as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(keys, ["0008,1032", "0010,0010"], "a value that differs, a tag one image lacks and the pixel data are left out");
-        assert_eq!(common_tags(&[a.clone()]).as_object().unwrap().len(), 4, "one image: all its tags but the pixel data");
+        assert_eq!(common_tags(std::slice::from_ref(&a)).as_object().unwrap().len(), 4, "one image: all its tags but the pixel data");
         assert_eq!(common_tags(&[]), json!({}));
     }
 }

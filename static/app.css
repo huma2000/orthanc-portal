@@ -927,3 +927,5 @@ details.dicom-part[open] > summary { border-bottom: 1px solid var(--line); }
 table.dicom-tags td:first-child { width: 7.5rem; }
 table.dicom-tags td:nth-child(2) { width: 18rem; }
 .dicom-view > .panel { margin-top: 0; }
+/* Update now (Settings > General > New versions) */
+.update-now { display: grid; gap: 0.5rem; padding: 0.7rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-alt); }
