@@ -771,11 +771,12 @@ impl OrthancClient {
     /// Starts a C-STORE of a whole study to the node `alias` and returns the id of
     /// the Orthanc **job** doing it. `"Synchronous": false` makes the HTTP call
     /// return immediately; progress is read later with [`OrthancClient::get_job`].
-    pub async fn store_to_modality(&self, alias: &str, study_id: &str) -> Result<String, AppError> {
+    /// `resource`: a study, series or image (Orthanc sends whatever it is given).
+    pub async fn store_to_modality(&self, alias: &str, resource: &str) -> Result<String, AppError> {
         let alias = utf8_percent_encode(alias, PATH_SEGMENT);
         let resp = self
             .request(Method::POST, &format!("/modalities/{alias}/store"))
-            .json(&json!({ "Resources": [study_id], "Synchronous": false }))
+            .json(&json!({ "Resources": [resource], "Synchronous": false }))
             .timeout(JSON_TIMEOUT)
             .send()
             .await?;

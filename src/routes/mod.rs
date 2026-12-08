@@ -186,6 +186,8 @@ fn staff_router(state: AppState) -> Router {
         // --- images, tags, PDF reports, single files, NIfTI, several studies in one ZIP ---
         .route("/series/{id}/instances", get(files::series_instances))
         .route("/instances/{id}/tags", get(files::instance_tags))
+        .route("/studies/{id}/tags", get(files::study_tags))
+        .route("/series/{id}/tags", get(files::series_tags))
         .route("/instances/{id}/preview", get(files::instance_preview))
         .route("/instances/{id}/pdf", get(files::instance_pdf))
         .route("/instances/{id}/download", get(files::instance_download))
@@ -232,6 +234,7 @@ fn staff_router(state: AppState) -> Router {
         // --- send to remote DICOM nodes ---
         .route("/modalities", get(send::list_modalities))
         .route("/studies/{id}/send", post(send::send_study))
+        .route("/series/{id}/send", post(send::send_series))
         .route("/studies/{id}/copy", post(copy::copy_study))
         .route("/send", post(send::send_many))
         .route("/transfers", get(send::list_transfers))

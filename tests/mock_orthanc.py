@@ -376,6 +376,29 @@ def all_series():
     return DEMO_SERIES if DEMO else {SERIES_ID: SERIES, SR_ID: SR_SERIES}
 
 
+# The tag numbers of the main DICOM tags, to give each image its tags like Orthanc (full format).
+TAG_NUMBERS = {
+    "PatientName": "0010,0010", "PatientID": "0010,0020", "PatientBirthDate": "0010,0030", "PatientSex": "0010,0040",
+    "OtherPatientIDs": "0010,1000", "StudyDate": "0008,0020", "StudyTime": "0008,0030", "AccessionNumber": "0008,0050",
+    "StudyDescription": "0008,1030", "ReferringPhysicianName": "0008,0090", "RequestingPhysician": "0032,1032",
+    "InstitutionName": "0008,0080", "StudyInstanceUID": "0020,000d", "StudyID": "0020,0010",
+    "SeriesInstanceUID": "0020,000e", "SeriesNumber": "0020,0011", "SeriesDescription": "0008,103e",
+    "Modality": "0008,0060", "BodyPartExamined": "0018,0015", "SeriesDate": "0008,0021", "Manufacturer": "0008,0070",
+}
+
+
+def shared_tags(study, series=None):
+    """The tags of a study (and of one of its series), in Orthanc's full format (`/instances/{id}/tags`)."""
+    tags = {}
+    parts = [study.get("PatientMainDicomTags", {}), study.get("MainDicomTags", {})] + ([series["MainDicomTags"]] if series else [])
+    for part in parts:
+        for name, value in part.items():
+            if name in TAG_NUMBERS: tags[TAG_NUMBERS[name]] = {"Name": name, "Type": "String", "Value": value}
+    tags["0008,1032"] = {"Name": "ProcedureCodeSequence", "Type": "Sequence",
+                         "Value": [{"0008,0100": {"Name": "CodeValue", "Type": "String", "Value": "CT-CHEST"}}]}
+    return dict(sorted(tags.items()))
+
+
 def instances_of(series):
     out = []
     for n, iid in enumerate(series["Instances"]):
@@ -421,6 +444,10 @@ def extra_get(h, p, query):
     if m: return h._send(b"SCANNER1", "text/plain")
     m = re.match(r"^/series/([^/]+)/instances$", p)
     if m and m.group(1) in all_series(): return h._json(instances_of(all_series()[m.group(1)]))
+    m = re.match(r"^/(studies|series)/([^/]+)/shared-tags$", p)
+    if m:  # the portal must not ask this (it reads every file of the study): only logged
+        log("shared_tags", {"id": m.group(2)})
+        return h._json({})
     m = re.match(r"^/series/([^/]+)/study$", p)
     if m:
         series = all_series().get(m.group(1))
@@ -438,11 +465,13 @@ def extra_get(h, p, query):
         kind = m.group(2)
         log("instance", {"id": m.group(1), "what": kind})
         if kind == "tags":
-            return h._json({"0010,0010": {"Name": "PatientName", "Type": "String", "Value": "DOE^JOHN"},
-                            "0008,0060": {"Name": "Modality", "Type": "String", "Value": series["MainDicomTags"].get("Modality", "")},
-                            "0008,1032": {"Name": "ProcedureCodeSequence", "Type": "Sequence",
-                                          "Value": [{"0008,0100": {"Name": "CodeValue", "Type": "String", "Value": "CT-CHEST"}}]},
-                            "7fe0,0010": {"Name": "PixelData", "Type": "Null", "Value": None}})
+            # The tags of its study and series, plus its own number (which differs from image to image).
+            study = all_studies().get(series["ParentStudy"])
+            tags = shared_tags(study or {}, series)
+            number = series["Instances"].index(m.group(1)) + 1 if m.group(1) in series["Instances"] else 1
+            tags["0020,0013"] = {"Name": "InstanceNumber", "Type": "String", "Value": str(number)}
+            tags["7fe0,0010"] = {"Name": "PixelData", "Type": "Null", "Value": None}
+            return h._json(tags)
         if kind == "pdf": return h._send(PDF, "application/pdf")
         if kind == "file": return h._send(b"DICM-one-file", "application/dicom")
         return h._send(JPEG, "image/jpeg")

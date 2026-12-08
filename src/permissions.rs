@@ -18,6 +18,7 @@
 //! | `edit`      | Modify tags, anonymize, add a series (when switched on in Settings)    |
 //! | `retrieve`  | Search other systems and bring studies in (query / retrieve)           |
 //! | `worklists` | See, create and delete modality worklists                              |
+//! | `tags`      | See every DICOM tag of studies, series and images (administrators can too) |
 //!
 //! All accounts live on the **intranet**. People outside never have an account: they get a
 //! one-study invitation link (see `routes/shares.rs` and `routes/guest.rs`), which has its
@@ -47,11 +48,12 @@ pub enum Permission {
     Edit,
     Retrieve,
     Worklists,
+    Tags,
 }
 
 impl Permission {
     /// Every permission, in the order shown in the admin screen.
-    pub const ALL: [Permission; 12] = [
+    pub const ALL: [Permission; 13] = [
         Permission::Read,
         Permission::Visualize,
         Permission::Upload,
@@ -64,6 +66,7 @@ impl Permission {
         Permission::Edit,
         Permission::Retrieve,
         Permission::Worklists,
+        Permission::Tags,
     ];
 
     /// Stable machine name, used in the database, in the JSON API and in error messages.
@@ -81,6 +84,7 @@ impl Permission {
             Permission::Edit => "edit",
             Permission::Retrieve => "retrieve",
             Permission::Worklists => "worklists",
+            Permission::Tags => "tags",
         }
     }
 
@@ -101,6 +105,7 @@ impl Permission {
             Permission::Edit => "Change tags, anonymize, add a series (if switched on in Settings > Features)",
             Permission::Retrieve => "Search other DICOM systems and bring studies in",
             Permission::Worklists => "See, create and delete modality worklists",
+            Permission::Tags => "See every DICOM tag of studies, series and images",
         }
     }
 
@@ -151,10 +156,11 @@ impl PermissionSet {
             || self.contains(Permission::Retrieve)
             || self.contains(Permission::Download)
             || self.contains(Permission::Send)
-            || self.contains(Permission::Share);
+            || self.contains(Permission::Share)
+            || self.contains(Permission::Tags);
         if needs_read && !self.contains(Permission::Read) {
             return Err(AppError::BadRequest(
-                "The 'visualize', 'labels', 'delete', 'edit', 'retrieve', 'download', 'send' and 'share' permissions require the 'read' permission"
+                "The 'visualize', 'labels', 'delete', 'edit', 'retrieve', 'download', 'send', 'share' and 'tags' permissions require the 'read' permission"
                     .into(),
             ));
         }

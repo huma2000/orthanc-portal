@@ -78,6 +78,8 @@ the section in brackets has the details.
 * **Auto-forward rules**: studies that arrive and match (modality, sending AE title, institution,
   description, labels) are sent on automatically and/or **announced by email** *(switch)*.
 * **Modality worklists**: see, create, change and delete *(switch)*.
+* **DICOM details**: a click on the description of a study (or of a series) opens a page with every DICOM
+  tag of the study and of each of its series, with one filter box (permission `tags`).
 
 **Changing the archive** (section 9b, each *(switch)* and its own permission)
 
@@ -567,8 +569,9 @@ with an invitation have no account and no permissions, only their link (section 
 | `edit` | Change tags, move studies and series, anonymize, add a series, when allowed (administrators can too) |
 | `retrieve` | Search other systems and bring studies in (query / retrieve), when allowed (administrators can too) |
 | `worklists` | See, create, change and delete modality worklists, when allowed (administrators can too) |
+| `tags` | See every DICOM tag: the **DICOM details** page of a study and its series, the tags of one image (administrators can too) |
 
-Rules: `visualize`, `download`, `send` and `share` require `read`. The last active administrator cannot be
+Rules: `visualize`, `download`, `send`, `share` and `tags` require `read`. The last active administrator cannot be
 removed or disabled, and nobody can delete or demote their own account.
 
 Ready-made roles in the *Settings > Users* screen (they only pre-tick the checkboxes; you can adjust them, and edit the list itself in **Settings > Roles**):
@@ -875,6 +878,9 @@ declaring them in Orthanc's `DicomModalities`. Do not forget to declare Orthanc'
 other side.
 
 1. On the **Search** page (or the home page), click **Send to...** on a study, pick the destination, **Send study**.
+   To send **one series only** (a report, the series a colleague asked for), use **Send to...** on that series:
+   in the list of the study's series, or on the Series search. Only its images are sent; the Transfers page shows
+   it as *patient | date | study > modality series*.
 2. The portal asks Orthanc to run a C-STORE job (`POST /modalities/{alias}/store` with
    `"Synchronous": false`), stores the job id and answers immediately.
 3. The **Transfers** page shows each transfer with the live Orthanc job
@@ -1321,6 +1327,7 @@ removes it), and must be typed again when its address moves to another server.
 | `GET /api/series/{id}/download[?dicomdir=true]` | download | ZIP of a series |
 | `GET /api/modalities` | send | DICOM destinations |
 | `POST /api/studies/{id}/send` `{ "target": "alias" }` | send | Start sending a study |
+| `POST /api/series/{id}/send` `{ "target": "alias" }` | send | Start sending one series only (same destinations; `{ transfer_id, job_id }`) |
 | `GET /api/transfers` | send | Recent transfers + live job state |
 | `POST /api/studies/{id}/share` `{ "minutes": 2880, "downloads": 1, "note": "", "email"?: { "to", "message"?, "include_password"? } }` | share | Create an invitation (`hours` is still accepted instead of `minutes`): answers `{ id, url, password, password_kept, expires_at, minutes, max_downloads, label, email: { sent, to, error?, password_email?: { sent, error? } } }` (`password_email` when the password went in a separate email) |
 | `PUT /api/shares/{id}` `{ "minutes"?, "downloads_left"?, "note"?, "new_password"?, "email"? }` | share (creator) or admin | Change a link that was not revoked (`minutes` from now, also for an expired link) and optionally email the update; answers the new `password` when one was asked, and `email` |
@@ -1365,7 +1372,9 @@ removes it), and must be typed again when its address moves to another server.
 
 | Method & path | Permission | Purpose |
 |---|---|---|
-| `GET /api/series/{id}/instances`, `GET /api/instances/{id}/tags` | read (+ feature) | The images of a series; the DICOM tags of one |
+| `GET /api/series/{id}/instances` | read (+ feature) | The images of a series |
+| `GET /api/instances/{id}/tags` | tags (+ feature) | Every DICOM tag of one image |
+| `GET /api/studies/{id}/tags`, `GET /api/series/{id}/tags` | tags | The DICOM tags every image of the study (series) shares: Orthanc's `shared-tags` |
 | `GET /api/instances/{id}/preview`, `/pdf` | visualize (+ feature) | A picture of one image; its encapsulated PDF |
 | `GET /api/instances/{id}/download`, `GET /api/series/{id}/nifti` | download (+ feature) | One DICOM file; a series as NIfTI |
 | `GET /api/download?studies=a,b&dicomdir=` | download (+ bulk) | Several studies in one ZIP |

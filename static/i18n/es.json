@@ -1,6 +1,20 @@
 {
  "_about": "Spanish (Spain). 'texts': the interface (app.js, share.js), English text -> translation. 'messages': the server's messages; their {names} match any value. Keys keep the English text exactly (without surrounding spaces).",
  "texts": {
+  "DICOM details": "Detalles DICOM",
+  "Every DICOM tag of this series": "Todas las etiquetas DICOM de esta serie",
+  "Every DICOM tag of this study": "Todas las etiquetas DICOM de este estudio",
+  "(no description)": "(sin descripción)",
+  "No tag matches the filter.": "Ninguna etiqueta coincide con el filtro.",
+  "No tag.": "Ninguna etiqueta.",
+  "Back": "Volver",
+  "See every DICOM tag of studies, series and images": "Ver todas las etiquetas DICOM de estudios, series e imágenes",
+  "The tags every image of the study, or of the series, has with the same value. The tags of each image: Images, on a series.": "Las etiquetas que todas las imágenes del estudio, o de la serie, tienen con el mismo valor. Las etiquetas de cada imagen: Imágenes, en una serie.",
+  "Send series": "Enviar serie",
+  "Send series to a DICOM destination": "Enviar la serie a un destino DICOM",
+  "Only this series: {series}": "Solo esta serie: {series}",
+  "Orthanc sends the images of this series to the chosen destination (DICOM C-STORE, or the Orthanc / DICOMweb protocol), and nothing else of the study.": "Orthanc envía las imágenes de esta serie al destino elegido (DICOM C-STORE, o el protocolo de Orthanc / DICOMweb), y nada más del estudio.",
+  "Send this series only to a DICOM destination": "Enviar solo esta serie a un destino DICOM",
   "The images are removed from the archive. A copy goes to the recycle bin, from where an administrator can restore it for a while.": "Las imágenes se quitan del archivo. Una copia va a la papelera, desde donde un administrador puede restaurarla durante un tiempo.",
   "Its images are removed from the archive. A copy goes to the recycle bin, from where an administrator can restore it for a while.": "Sus imágenes se quitan del archivo. Una copia va a la papelera, desde donde un administrador puede restaurarla durante un tiempo.",
   "Loading notes...": "Cargando notas...",
@@ -1622,6 +1636,7 @@
   "Shown while Weasis starts from a patient CD. PNG, JPEG or GIF, up to 1 MB; about 400 x 250 pixels looks best. Without one, the portal's logo is used (when it is a PNG, JPEG or GIF), otherwise Weasis' own.": "Se muestra mientras Weasis arranca desde un CD del paciente. PNG, JPEG o GIF, hasta 1 MB; unos 400 x 250 píxeles quedan mejor. Sin él, se usa el logotipo del portal (si es PNG, JPEG o GIF) o, si no, el de Weasis."
  },
  "messages": {
+  "The 'visualize', 'labels', 'delete', 'edit', 'retrieve', 'download', 'send', 'share' and 'tags' permissions require the 'read' permission": "Los permisos «visualize», «labels», «delete», «edit», «retrieve», «download», «send», «share» y «tags» necesitan el permiso «read»",
   "Notes on studies are switched off": "Las notas en los estudios están desactivadas",
   "Write something in the note": "Escriba algo en la nota",
   "A note can have at most {0} characters": "Una nota puede tener como máximo {0} caracteres",
@@ -1769,7 +1784,6 @@
   "Start the set-up again: no QR code is waiting to be confirmed": "Vuelva a empezar la configuración: no hay ningún código QR pendiente de confirmar",
   "Test email sent to {to_text}.": "Correo de prueba enviado a {to_text}.",
   "That username is already taken": "Ese nombre de usuario ya existe",
-  "The 'visualize', 'labels', 'delete', 'edit', 'retrieve', 'download', 'send' and 'share' permissions require the 'read' permission": "Los permisos «visualize», «labels», «delete», «edit», «retrieve», «download», «send» y «share» necesitan el permiso «read»",
   "The action is cancel, pause, resume or resubmit": "La acción es cancel, pause, resume o resubmit",
   "The address answers, but it is not an Orthanc REST API": "La dirección responde, pero no es una API REST de Orthanc",
   "The AE title must have 1-16 printable ASCII characters (no backslash)": "El título AE debe tener de 1 a 16 caracteres ASCII imprimibles (sin barra invertida)",

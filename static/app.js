@@ -64,6 +64,8 @@ const root = document.getElementById("app");
 
 /** Does the signed-in user own this permission? (UI convenience only: the server enforces it.) */
 const can = (permission) => !!state.user && state.user.permissions.includes(permission);
+/** May see every DICOM tag (the DICOM details page, the tags of an image): "tags", or administrator. */
+const mayTags = () => can("read") && (can("tags") || can("admin"));
 
 /** Is this account limited to the studies of some labels? (Never an administrator.) */
 const labelRestricted = () => !!state.user && state.user.labels != null && !can("admin");
@@ -833,6 +835,8 @@ const SIMPLE_PAGES = [
   { id: "transfers", label: "Transfers", icon: "transfers", needs: null, when: () => can("send") || !!opts().retrieve, build: buildTransfersView },
   { id: "retrieve", label: "Retrieve", icon: "retrieve", needs: null, when: () => !!opts().retrieve, build: buildRetrieveView },
   { id: "worklists", label: "Worklists", icon: "worklist", needs: null, when: () => !!opts().worklists, build: buildWorklistsView },
+  // Not in the icon column: opened from a study (a click on its description, see openDicomDetails).
+  { id: "dicom", label: "DICOM details", icon: "tag", needs: null, hidden: true, when: () => mayTags() && !!state.dicom, build: buildDicomView },
   { id: "account", label: "My account", icon: "account", needs: null, bottom: true, build: buildAccountView,
     when: () => opts().account_self_service !== false || (state.user.features.two_factor || "off") !== "off" },
   { id: "help", label: "Help", icon: "help", needs: null, bottom: true, build: buildHelpView },
@@ -874,13 +878,15 @@ function renderSimplified() {
     type: "button", class: "side-btn", "data-tip": label, "aria-label": label,
     "aria-current": isCurrent ? "page" : null, onclick,
   }, icon(iconName), h("span", { class: "side-label", "aria-hidden": "true" }, label), extra);
-  const pageButton = (p) => sideButton(p.label, p.icon, () => { state.simpleView = p.id; renderApp(); }, p.id === current.id,
+  // A page without an icon (DICOM details) lights the icon of the page it was opened from.
+  const lit = current.hidden ? (state.dicom && state.dicom.back) : current.id;
+  const pageButton = (p) => sideButton(p.label, p.icon, () => { state.simpleView = p.id; renderApp(); }, p.id === lit,
     p.id === "upload" ? uploadBadge() : null);
 
   const side = h("nav", { class: "simple-side", "aria-label": "Main" },
-    h("div", { class: "side-group" }, pages.filter((p) => !p.bottom).map(pageButton)),
+    h("div", { class: "side-group" }, pages.filter((p) => !p.bottom && !p.hidden).map(pageButton)),
     h("div", { class: "side-group" },
-      pages.filter((p) => p.bottom).map(pageButton),
+      pages.filter((p) => p.bottom && !p.hidden).map(pageButton),
       sideButton(t("Log out ({user})", { user: state.user.username }), "logout", signOut)));
 
   const showTotal = options.show_total !== false && can("read");
@@ -1120,6 +1126,7 @@ function openStudyDialog(study) {
       can("admin") && study.study_instance_uid
         ? h("button", { class: "btn", type: "button", onclick: () => { dialog.close(); openAccessHistory(study); } }, "Access history")
         : null,
+      mayTags() ? h("button", { class: "btn", type: "button", onclick: () => openDicomDetails(study) }, "DICOM details") : null,
       h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Close"))));
   dialog.addEventListener("close", () => dialog.remove());
   document.body.append(dialog);
@@ -1822,7 +1829,7 @@ const STUDY_COLUMNS = {
   sex: { title: "Sex", sort: "sex", cell: (s) => h("td", null, s.patient_sex || dash()) },
   other_ids: { title: "Other patient IDs", sort: "other_ids", cell: (s) => h("td", { class: "mono" }, s.other_patient_ids || dash()) },
   study_date: { title: "Study date", sort: "study_date", cell: (s) => h("td", { class: "nowrap" }, formatDicomDate(s.study_date) || dash()) },
-  description: { title: "Description", sort: "description", cell: (s) => h("td", null, s.study_description || dash()) },
+  description: { title: "Description", sort: "description", cell: (s) => h("td", null, dicomLink(s, null, s.study_description)) },
   accession: { title: "Accession number", sort: "accession", cell: (s) => h("td", { class: "mono" }, s.accession_number || dash()) },
   referring: { title: "Referring physician", sort: "referring", cell: (s) => h("td", null, s.referring_physician ? formatName(s.referring_physician) : dash()) },
   requesting: { title: "Requesting physician", sort: "requesting", cell: (s) => h("td", null, s.requesting_physician ? formatName(s.requesting_physician) : dash()) },
@@ -1967,7 +1974,7 @@ function renderSeriesBox(seriesList, study = null) {
         showThumbs() ? h("td", { class: "thumb-cell" }, thumb("series", s.id, s.modality, true)) : null,
         h("td", null, s.series_number || dash()),
         h("td", null, chip(s.modality)),
-        h("td", null, s.description || dash()),
+        h("td", null, study ? dicomLink(study, s.id, s.description) : (s.description || dash())),
         h("td", null, s.body_part || dash()),
         h("td", { class: "num" }, s.instances_count),
         h("td", null, h("div", { class: "actions" }, seriesActions(s, study))))))));
@@ -1980,6 +1987,7 @@ function seriesActions(s, study) {
     can("visualize") && viewersOpt().wsi && s.modality === "SM"
       ? actionButton("a", "viewers", "Slide viewer", "Open in the whole-slide viewer (microscopy)", { class: "btn small", href: `/wsi/app/viewer.html?series=${s.id}`, target: "_blank", rel: "noopener" }) : null,
     can("download") ? downloadMenu("series", s.id) : null,
+    can("send") ? actionButton("button", "send", "Send to...", "Send this series only to a DICOM destination", { class: "btn small", type: "button", onclick: () => openSendDialog(study || s.study, s) }) : null,
     seriesManageMenu(s, study),
   ];
 }
@@ -2008,10 +2016,10 @@ function seriesRow(s) {
     showThumbs() ? h("td", { class: "thumb-cell" }, thumb("series", s.id, s.modality)) : null,
     h("td", null, h("div", { class: "patient" }, study ? formatName(study.patient_name) : dash()), study ? h("div", { class: "sub mono" }, study.patient_id) : null),
     h("td", { class: "nowrap" }, study ? formatDicomDate(study.study_date) : dash()),
-    h("td", null, (study && study.study_description) || dash()),
+    h("td", null, study ? dicomLink(study, null, study.study_description) : dash()),
     h("td", null, s.series_number || dash()),
     h("td", null, chip(s.modality)),
-    h("td", null, s.description || dash()),
+    h("td", null, study ? dicomLink(study, s.id, s.description) : (s.description || dash())),
     h("td", null, s.body_part || dash()),
     h("td", { class: "num" }, s.instances_count),
     severalServers() ? h("td", null, serverBadges(s)) : null,
@@ -2020,8 +2028,104 @@ function seriesRow(s) {
       study ? actionButton("button", "patient", "Other studies of this patient", "All the studies of this patient", { class: "btn small", type: "button", onclick: () => openPatientStudies(study) }) : null,
       opts().instances ? actionButton("button", "images", "Images", "The images of this series and their DICOM tags", { class: "btn small", type: "button", onclick: () => openInstancesDialog(s) }) : null,
       can("download") ? downloadMenu("series", s.id) : null,
+      can("send") ? actionButton("button", "send", "Send to...", "Send this series only to a DICOM destination", { class: "btn small", type: "button", onclick: () => openSendDialog(study || s.study, s) }) : null,
       seriesManageMenu(s, study),
     ])));
+}
+
+/* ---- DICOM details: every tag of a study and of its series ---- */
+
+/**
+ * The description of a study (or of one of its series, `seriesId`): for people who may see the
+ * DICOM tags, a link to the DICOM details page; otherwise plain text.
+ */
+function dicomLink(study, seriesId, text) {
+  if (!mayTags() || !study || !study.id) return text || dash();
+  return h("button", {
+    class: "link-button", type: "button",
+    title: lookup(seriesId ? "Every DICOM tag of this series" : "Every DICOM tag of this study"),
+    onclick: () => openDicomDetails(study, seriesId),
+  }, text || lookup("(no description)"));
+}
+
+/** Opens the DICOM details page of a study, with one of its series open (`seriesId`). */
+function openDicomDetails(study, seriesId = null) {
+  document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+  const back = state.simpleView === "dicom" ? (state.dicom && state.dicom.back) : state.simpleView;
+  state.dicom = { study, seriesId, back };
+  state.simpleView = "dicom";
+  renderApp();
+  document.querySelector(".simple-main")?.scrollTo(0, 0);
+}
+
+/**
+ * The DICOM details page: the tags shared by every image of the study (patient, study, equipment...),
+ * then each series, opened on demand, with the tags shared by its images. One filter box for all.
+ * The tags of each image are in the Images window of the series.
+ */
+function buildDicomView() {
+  const { study, seriesId, back } = state.dicom;
+  const goBack = () => { state.simpleView = back || "home"; state.dicom = null; renderApp(); };
+  const filter = h("input", { type: "search", placeholder: "Filter: name, tag or value", "aria-label": "Filter the tags" });
+  const tables = []; // the drawn tables: each redraws itself when the filter changes
+
+  /** A tags table filled from `url` (Orthanc's full format). */
+  function tagsTable(url) {
+    const slot = h("div", null, h("div", { class: "loading" }, "Loading the tags..."));
+    api("GET", url).then((tags) => {
+      const rows = flattenTags(tags);
+      const body = h("tbody");
+      const draw = () => {
+        const q = filter.value.trim().toLowerCase();
+        const shown = rows.filter((r) => !q || r.join(" ").toLowerCase().includes(q));
+        body.replaceChildren(...shown.map(([tag, name, value, depth]) =>
+          h("tr", null, h("td", { class: "mono nowrap" }, tag), h("td", { class: depth ? "tag-nested" : null }, name), h("td", { class: "tag-value" }, value))));
+        if (!shown.length) body.append(h("tr", null, h("td", { colspan: 3, class: "muted" }, rows.length ? "No tag matches the filter." : "No tag.")));
+      };
+      tables.push(draw);
+      draw();
+      slot.replaceChildren(h("div", { class: "table-wrap" }, h("table", { class: "data dicom-tags" },
+        h("thead", null, h("tr", null, h("th", null, "Tag"), h("th", null, "Name"), h("th", null, "Value"))), body)));
+    }).catch((e) => slot.replaceChildren(h("p", { class: "form-error" }, e.message)));
+    return slot;
+  }
+  filter.addEventListener("input", () => tables.forEach((draw) => draw()));
+
+  const seriesSlot = h("div", { class: "dicom-series" }, h("div", { class: "loading" }, "Loading series..."));
+  api("GET", `/api/studies/${study.id}/series`).then((list) => {
+    if (!list.length) { seriesSlot.replaceChildren(h("p", { class: "muted" }, "This study contains no series.")); return; }
+    seriesSlot.replaceChildren(...list.map((s) => {
+      const part = h("details", { class: "panel dicom-part" },
+        h("summary", null,
+          h("span", { class: "dicom-series-title" }, s.series_number ? `#${s.series_number} ` : "", chip(s.modality), " ", s.description || lookup("(no description)")),
+          h("span", { class: "muted" }, " · ", imagesCount(s.instances_count), s.body_part ? ` · ${s.body_part}` : "")));
+      let loaded = false;
+      part.addEventListener("toggle", () => {
+        if (!part.open || loaded) return;
+        loaded = true;
+        part.append(tagsTable(`/api/series/${s.id}/tags`));
+      });
+      if (s.id === seriesId) {
+        part.open = true;
+        requestAnimationFrame(() => part.scrollIntoView({ block: "start" }));
+      }
+      return part;
+    }));
+  }).catch((e) => seriesSlot.replaceChildren(h("p", { class: "form-error" }, e.message)));
+
+  const facts = [formatName(study.patient_name), study.patient_id, formatDicomDate(study.study_date), study.study_description]
+    .filter(Boolean).join(" · ");
+  return h("div", { class: "view dicom-view" },
+    h("div", { class: "page-head" }, h("h1", null, "DICOM details"),
+      h("div", { class: "head-actions" },
+        h("button", { class: "btn", type: "button", onclick: goBack }, "Back"))),
+    h("p", { class: "dicom-facts" }, facts,
+      severalServers() ? h("span", null, " ", serverBadges(study)) : null),
+    h("div", { class: "dicom-filter" }, filter,
+      h("span", { class: "muted" }, "The tags every image of the study, or of the series, has with the same value. The tags of each image: Images, on a series.")),
+    h("section", { class: "panel dicom-part" }, h("h2", null, "Study"), tagsTable(`/api/studies/${study.id}/tags`)),
+    h("h2", null, "Series"),
+    seriesSlot);
 }
 
 /* ====================================================================
@@ -2111,11 +2215,15 @@ function cdExportItem(ids) {
  * Dialog to send a whole study to a remote DICOM node (an Orthanc "modality").
  * The transfer runs as an Orthanc job; follow it in the Transfers tab.
  */
-async function openSendDialog(studyOrList) {
-  const studies = [].concat(studyOrList);
+/**
+ * "Send to...": one study, several studies (`studyOrList`), or one series of a study (`series`,
+ * with its study when known): Orthanc sends the images to a DICOM node, a peer or a DICOMweb server.
+ */
+async function openSendDialog(studyOrList, series = null) {
+  const studies = [].concat(studyOrList || {});
   const study = studies[0];
   // Each Orthanc server sends to its own destinations: the studies must be on one server.
-  const server = study.server || "main";
+  const server = (series && series.server) || study.server || "main";
   if (studies.some((s) => (s.server || "main") !== server)) {
     toast("These studies are on several Orthanc servers: send the studies of one server at a time.", "error", 8000);
     return;
@@ -2135,7 +2243,7 @@ async function openSendDialog(studyOrList) {
     h("option", { value: n.id }, [n.description ? `${n.description}: ${n.id}` : n.id,
       n.aet ? `  ${t("({aet} at {address})", { aet: n.aet, address: `${n.host}:${n.port}` })}` : n.url ? `  (${n.url})` : "",
       kindName[n.kind] ? ` ${t(kindName[n.kind])}` : ""].join(""))));
-  const submit = h("button", { class: "btn primary", type: "submit" }, studies.length > 1 ? t("Send {n} studies", { n: studies.length }) : "Send study");
+  const submit = h("button", { class: "btn primary", type: "submit" }, series ? "Send series" : studies.length > 1 ? t("Send {n} studies", { n: studies.length }) : "Send study");
 
   const dialog = h("dialog", null, h("form", {
     onsubmit: async (event) => {
@@ -2143,7 +2251,9 @@ async function openSendDialog(studyOrList) {
       error.hidden = true;
       submit.disabled = true;
       try {
-        if (studies.length > 1) {
+        if (series) {
+          await api("POST", `/api/series/${series.id}/send`, { target: target.value });
+        } else if (studies.length > 1) {
           const r = await api("POST", "/api/send", { target: target.value, studies: studies.map((s) => s.id) });
           if (r.errors.length) toast(t("{n} could not be sent: {error}", { n: r.errors.length, error: translateMessage(r.errors[0]) }), "error", 10000);
         } else {
@@ -2158,13 +2268,22 @@ async function openSendDialog(studyOrList) {
       }
     },
   },
-    h("h2", null, studies.length > 1 ? t("Send {n} studies", { n: studies.length }) : "Send study to a DICOM destination"),
+    h("h2", null, series ? "Send series to a DICOM destination" : studies.length > 1 ? t("Send {n} studies", { n: studies.length }) : "Send study to a DICOM destination"),
     studies.length > 1
       ? h("ul", null, studies.slice(0, 8).map((s) => h("li", null, studyLine(s))), studies.length > 8 ? h("li", null, t("and {n} more", { n: studies.length - 8 })) : null)
-      : h("p", null, h("b", null, formatName(study.patient_name)), " ", formatDicomDate(study.study_date), study.study_description ? `, ${study.study_description}` : ""),
+      : study.patient_name || study.study_date
+        ? h("p", null, h("b", null, formatName(study.patient_name)), " ", formatDicomDate(study.study_date), study.study_description ? `, ${study.study_description}` : "")
+        : null,
+    series
+      ? h("p", null, t("Only this series: {series}", {
+        series: [series.series_number ? `#${series.series_number}` : "", series.modality, series.description].filter(Boolean).join(" ") || t("Series"),
+      }), series.instances_count != null ? ` (${imagesCount(series.instances_count)})` : "")
+      : null,
     error,
     h("label", null, severalServers() ? t("Destination (of {server})", { server: serverName(server) }) : "Destination", target),
-    h("p", { class: "muted" }, "Orthanc sends every image to the chosen destination (DICOM C-STORE, or the Orthanc / DICOMweb protocol). Each study is one transfer."),
+    h("p", { class: "muted" }, series
+      ? "Orthanc sends the images of this series to the chosen destination (DICOM C-STORE, or the Orthanc / DICOMweb protocol), and nothing else of the study."
+      : "Orthanc sends every image to the chosen destination (DICOM C-STORE, or the Orthanc / DICOMweb protocol). Each study is one transfer."),
     h("div", { class: "dialog-actions" },
       h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Cancel"),
       submit)));
@@ -2221,6 +2340,51 @@ function openCopyDialog(study) {
 document.addEventListener("click", (event) => {
   document.querySelectorAll("details.menu[open]").forEach((d) => { if (!d.contains(event.target)) d.removeAttribute("open"); });
 });
+
+/**
+ * An open menu is drawn over the page, next to its button, rather than inside the table: the boxes
+ * that scroll (recent studies, results) would otherwise cut it off. It opens upwards when there is
+ * more room above, and scrolls itself when it is taller than the room it has.
+ */
+function placeMenu(menu) {
+  const list = menu.querySelector(":scope > .menu-list");
+  const button = menu.querySelector(":scope > summary");
+  if (!list || !button) return;
+  const margin = 8, gap = 4;
+  const at = button.getBoundingClientRect();
+  // "auto", not "": the stylesheet places the list below its button (top, right), which must not apply here.
+  Object.assign(list.style, { position: "fixed", top: "auto", bottom: "auto", left: "auto", right: "auto", maxHeight: "", overflowY: "auto" });
+  const below = window.innerHeight - at.bottom - gap - margin;
+  const above = at.top - gap - margin;
+  if (list.offsetHeight <= below || below >= above) {
+    list.style.top = `${at.bottom + gap}px`;
+    list.style.maxHeight = `${Math.max(below, 120)}px`;
+  } else {
+    list.style.bottom = `${window.innerHeight - at.top + gap}px`;
+    list.style.maxHeight = `${above}px`;
+  }
+  // Right-aligned with its button, unless that pushes it out on the left.
+  if (at.right - list.offsetWidth < margin) list.style.left = `${margin}px`;
+  else list.style.right = `${Math.max(window.innerWidth - at.right, margin)}px`;
+}
+/** The menus open now: scrolling, which happens often, only looks at them. */
+const openMenus = new Set();
+document.addEventListener("toggle", (event) => {
+  const menu = event.target;
+  if (!(menu instanceof HTMLDetailsElement) || !menu.classList.contains("menu")) return;
+  if (menu.open) { openMenus.add(menu); placeMenu(menu); } else openMenus.delete(menu);
+}, true);
+// The page or a box scrolls, the window changes size: an open menu would be left behind, so it closes.
+const closeMenusOnMove = (event) => {
+  if (!openMenus.size) return;
+  for (const d of [...openMenus]) {
+    if (!d.isConnected) { openMenus.delete(d); continue; } // its page was redrawn
+    if (event.type === "scroll" && event.target instanceof Node && d.contains(event.target)) continue; // scrolling the menu itself
+    d.removeAttribute("open");
+  }
+};
+document.addEventListener("scroll", closeMenusOnMove, true);
+window.addEventListener("resize", closeMenusOnMove);
 
 /* ====================================================================
    8. UPLOAD
@@ -2986,250 +3150,250 @@ function openUserDialog(user, meta, reload) {
   dialog.showModal();
 }
 
-/**
- * Notes on a study: the current ones (newest first), a box to write one, and the history (earlier
- * versions and deleted notes). `onCount(n)` is told the number of current notes after each change.
- */
-function openNotesDialog(study, onCount = () => {}) {
-  const list = h("div", { class: "notes" }, h("div", { class: "loading" }, "Loading notes..."));
-  const error = h("div", { class: "form-error", role: "alert", hidden: true });
-  const text = h("textarea", { rows: 3, maxlength: 4000, placeholder: lookup("Write a note about this study"), "aria-label": lookup("Note") });
-  let editing = null; // the id of the note being changed
-  const save = h("button", { class: "btn primary", type: "submit" }, "Add note");
-  const cancel = h("button", { class: "btn", type: "button", hidden: true, onclick: () => { editing = null; text.value = ""; sync(); } }, "Cancel the change");
-  const sync = () => { save.textContent = lookup(editing ? "Save the change" : "Add note"); cancel.hidden = !editing; };
-  const url = `/api/studies/${study.id}/notes`;
-
-  function draw(answer) {
-    const current = answer.notes.filter((n) => !n.replaced && n.deleted_at == null).reverse();
-    const old = answer.notes.filter((n) => n.replaced || n.deleted_at != null).reverse();
-    study.notes = current.length;
-    onCount(current.length);
-    const mine = (n) => n.author === answer.me || answer.admin;
-    const row = (n, past) => h("div", { class: past ? "note old" : "note" },
-      h("div", { class: "note-head" }, h("b", null, n.author), " ", h("span", { class: "muted" }, formatTimestamp(n.ts)),
-        n.replaces ? h("span", { class: "muted" }, " ", lookup("(changed)")) : null,
-        n.replaced ? h("span", { class: "muted" }, " ", lookup("(earlier version)")) : null,
-        n.deleted_at ? h("span", { class: "muted" }, " ", t("(deleted by {user}, {date})", { user: n.deleted_by, date: formatTimestamp(n.deleted_at) })) : null),
-      h("div", { class: "note-text" }, n.text),
-      !past && mine(n) ? h("div", { class: "actions" },
-        h("button", { class: "btn small", type: "button", onclick: () => { editing = n.id; text.value = n.text; sync(); text.focus(); } }, "Change"),
-        h("button", {
-          class: "btn small danger", type: "button",
-          onclick: async () => {
-            if (!confirm(lookup("Delete this note? It stays in the history."))) return;
-            try { draw(await api("DELETE", `${url}/${n.id}`)); } catch (e) { toastError(e); }
-          },
-        }, "Delete")) : null);
-    list.replaceChildren(...[
-      current.length ? h("div", null, current.map((n) => row(n, false))) : h("p", { class: "muted" }, "No note on this study yet."),
-      old.length ? h("details", { class: "note-history" }, h("summary", null, t("History: {n} earlier versions and deleted notes", { n: old.length })), old.map((n) => row(n, true))) : null,
-    ].filter(Boolean));
-  }
-
-  const dialog = h("dialog", { class: "notes-dialog" }, h("form", {
-    class: "dialog-form",
-    onsubmit: async (event) => {
-      event.preventDefault();
-      error.hidden = true;
-      try {
-        draw(await api("POST", url, { text: text.value, replaces: editing }));
-        editing = null;
-        text.value = "";
-        sync();
-      } catch (e) {
-        error.textContent = e.message;
-        error.hidden = false;
-      }
-    },
-  },
-    h("h2", null, t("Notes: {patient}", { patient: formatName(study.patient_name) || study.patient_id || "" })),
-    h("p", { class: "muted" }, [formatDicomDate(study.study_date), study.study_description].filter(Boolean).join("  ·  ")),
-    list,
-    error,
-    text,
-    h("div", { class: "dialog-actions" },
-      cancel, save,
-      h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Close"))));
-  dialog.addEventListener("close", () => dialog.remove());
-  document.body.append(dialog);
-  dialog.showModal();
-  api("GET", url).then(draw).catch((e) => list.replaceChildren(h("div", { class: "empty" }, e.message)));
-}
-
-/** The Notes button of a study, with the number of its notes. */
-function notesButton(study) {
-  const badge = h("span", { class: "count-badge", hidden: !study.notes }, String(study.notes || ""));
-  const button = actionButton("button", "note", "Notes", "Notes on this study (with their history)", {
-    class: study.notes ? "btn small has-notes" : "btn small", type: "button",
-    onclick: () => openNotesDialog(study, (n) => {
-      badge.textContent = String(n);
-      badge.hidden = !n;
-      button.classList.toggle("has-notes", n > 0);
-    }),
-  });
-  button.append(badge);
-  return button;
-}
-
-/** "Today", "Yesterday", "Last 7 days", "Last 30 days", "Any date": fills the two date boxes. */
-function buildQuickDates(fromInput, toInput, onPick) {
-  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const ago = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return iso(d); };
-  const ranges = [["Today", 0, 0], ["Yesterday", 1, 1], ["Last 7 days", 6, 0], ["Last 30 days", 29, 0], ["Any date", null, null]];
-  const buttons = ranges.map(([label, from, to]) => {
-    const button = h("button", {
-      type: "button", class: "chip-toggle",
-      onclick: () => {
-        fromInput.value = from == null ? "" : ago(from);
-        toInput.value = to == null ? "" : ago(to);
-        mark();
-        onPick();
-      },
-    }, label);
-    button.range = () => (from == null ? ["", ""] : [ago(from), ago(to)]);
-    return button;
-  });
-  const mark = () => {
-    for (const b of buttons) {
-      const [from, to] = b.range();
-      b.setAttribute("aria-pressed", String(fromInput.value === from && toInput.value === to && !!(from || b === buttons[buttons.length - 1])));
-    }
-  };
-  fromInput.addEventListener("change", mark);
-  toInput.addEventListener("change", mark);
-  mark();
-  return h("div", { class: "field wide quick-dates" }, h("span", { class: "field-label" }, "Quick dates"), h("div", { class: "chips" }, buttons));
-}
-
-/** "Export CSV" of a studies search: every page of it (up to 5000 studies), as a spreadsheet. */
-async function exportSearchCsv(params, button) {
-  button.disabled = true;
-  try {
-    const url = `/api/studies/export.csv?${params}`;
-    const response = await fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "portal" } });
-    if (!response.ok) {
-      const data = await response.json().catch(() => null);
-      throw new ApiError(translateMessage((data && data.error) || "") || t("Request failed ({status})", { status: response.status }), response.status);
-    }
-    const blob = await response.blob();
-    const link = h("a", { href: URL.createObjectURL(blob), download: `studies-${new Date().toISOString().slice(0, 10)}.csv` });
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
-    if (response.headers.get("X-Export-Complete") === "false") toast("Only the first studies were exported: narrow the search to export the rest.", "info", 6000);
-  } catch (e) {
-    toastError(e);
-  } finally {
-    button.disabled = false;
-  }
-}
-
-/**
- * Configuration > Recycle bin: the deleted studies and series kept for a while (restore, delete
- * for good), and what the retention rule would delete.
- */
-function buildRecycleView() {
-  const container = h("section", { class: "panel" }, h("div", { class: "loading" }, "Loading..."));
-  const retention = h("section", { class: "panel" });
-
-  async function load() {
-    try {
-      const bin = await api("GET", "/api/admin/recycle");
-      const head = h("p", { class: "muted" }, bin.days > 0
-        ? t("Deleted studies and series stay here for {days} days ({size} in all), then they are deleted for good. Settings > Features changes the number of days.", { days: bin.days, size: formatBytes(bin.total_size) })
-        : t("The recycle bin is switched off: deleting is final (Settings > Features). What it still holds ({size}) stays until it is deleted here.", { size: formatBytes(bin.total_size) }));
-      if (!bin.entries.length) {
-        container.replaceChildren(head, h("div", { class: "empty" }, "The recycle bin is empty."));
-        return;
-      }
-      container.replaceChildren(head, h("div", { class: "table-wrap" }, h("table", { class: "data" },
-        h("thead", null, h("tr", null, ["Deleted", "By", "Patient", "Study date", "What", "Size", "Leaves the bin", "Actions"].map((c) => h("th", { class: c === "Size" ? "num" : (c === "Actions" ? "num" : null) }, c)))),
-        h("tbody", null, bin.entries.map((e) => h("tr", null,
-          h("td", null, formatTimestamp(e.deleted_at)),
-          h("td", null, e.reason === "retention" ? h("span", { class: "chip" }, "retention") : e.deleted_by),
-          h("td", null, h("span", { class: "patient" }, formatName(e.patient_name) || dash()), e.patient_id ? h("div", { class: "sub" }, e.patient_id) : null),
-          h("td", null, formatDicomDate(e.study_date) || dash()),
-          h("td", null, h("span", { class: "chip" }, e.level === "series" ? "series" : "study"), " ", e.description || dash(),
-            e.labels.length ? h("div", null, labelChips(e.labels)) : null,
-            severalServers() ? h("div", { class: "sub" }, serverName(e.server)) : null),
-          h("td", { class: "num" }, formatBytes(e.size)),
-          h("td", null, e.expires_at ? formatTimestamp(e.expires_at) : dash()),
-          h("td", null, h("div", { class: "actions" },
-            h("button", {
-              class: "btn small", type: "button",
-              onclick: async (event) => {
-                const button = event.currentTarget;
-                button.disabled = true;
-                try {
-                  await api("POST", `/api/admin/recycle/${e.id}/restore`);
-                  toast("Restored: it is back in the archive.");
-                  window.dispatchEvent(new Event("portal-archive-changed"));
-                  load();
-                } catch (err) { toastError(err); button.disabled = false; }
-              },
-            }, "Restore"),
-            h("button", {
-              class: "btn small danger", type: "button",
-              onclick: async () => {
-                if (!confirm(lookup("Delete it for good? It cannot be restored afterwards."))) return;
-                try { await api("DELETE", `/api/admin/recycle/${e.id}`); toast("Deleted for good."); load(); } catch (err) { toastError(err); }
-              },
-            }, "Delete for good")))))))));
-    } catch (e) {
-      container.replaceChildren(h("div", { class: "empty" }, e.message));
-    }
-  }
-
-  async function loadRetention() {
-    retention.replaceChildren(h("h3", null, "Retention"), h("div", { class: "loading" }, "Loading..."));
-    try {
-      const r = await api("GET", "/api/admin/retention");
-      if (!r.enabled) {
-        retention.replaceChildren(h("h3", null, "Retention"),
-          h("p", { class: "muted" }, "Off: studies are kept for ever. Settings > Features can delete the studies older than a number of years automatically (through the recycle bin)."));
-        return;
-      }
-      const total = r.servers.reduce((n, s) => n + (s.count || 0), 0);
-      retention.replaceChildren(h("h3", null, "Retention"),
-        h("p", null, t("Studies dated before {date} are deleted once a day, through the recycle bin ({years} years).", { date: formatDicomDate(r.before), years: r.years }),
-          r.keep_label ? [" ", t("Studies with the label {label} are kept.", { label: r.keep_label })] : null),
-        h("p", null, h("b", null, t("{n} studies would be deleted now.", { n: total }))),
-        r.servers.map((s) => h("div", null,
-          severalServers() ? h("h4", null, s.label) : null,
-          s.error ? h("p", { class: "form-error" }, s.error) : null,
-          s.examples && s.examples.length
-            ? h("ul", { class: "plain" }, s.examples.map((x) => h("li", null, `${formatDicomDate(x.study_date)}  ${formatName(x.patient_name)} (${x.patient_id})  ${x.study_description || ""}`)))
-            : null)),
-        h("div", { class: "filter-actions" },
-          h("button", {
-            class: "btn danger", type: "button", disabled: total === 0,
-            onclick: async (event) => {
-              if (!confirm(t("Delete the {n} expired studies now (through the recycle bin)?", { n: total }))) return;
-              const button = event.currentTarget;
-              button.disabled = true;
-              try {
-                const done = await api("POST", "/api/admin/retention/run");
-                toast(t("{n} studies deleted.", { n: done.deleted }));
-                load();
-                loadRetention();
-              } catch (e) { toastError(e); button.disabled = false; }
-            },
-          }, "Apply now")));
-    } catch (e) {
-      retention.replaceChildren(h("h3", null, "Retention"), h("div", { class: "empty" }, e.message));
-    }
-  }
-
-  load();
-  loadRetention();
-  return h("div", { class: "view" },
-    h("div", { class: "page-head" }, h("h2", null, "Recycle bin"),
-      h("button", { class: "btn", type: "button", onclick: () => { load(); loadRetention(); } }, "Refresh")),
-    container, retention);
-}
-
+/**
+ * Notes on a study: the current ones (newest first), a box to write one, and the history (earlier
+ * versions and deleted notes). `onCount(n)` is told the number of current notes after each change.
+ */
+function openNotesDialog(study, onCount = () => {}) {
+  const list = h("div", { class: "notes" }, h("div", { class: "loading" }, "Loading notes..."));
+  const error = h("div", { class: "form-error", role: "alert", hidden: true });
+  const text = h("textarea", { rows: 3, maxlength: 4000, placeholder: lookup("Write a note about this study"), "aria-label": lookup("Note") });
+  let editing = null; // the id of the note being changed
+  const save = h("button", { class: "btn primary", type: "submit" }, "Add note");
+  const cancel = h("button", { class: "btn", type: "button", hidden: true, onclick: () => { editing = null; text.value = ""; sync(); } }, "Cancel the change");
+  const sync = () => { save.textContent = lookup(editing ? "Save the change" : "Add note"); cancel.hidden = !editing; };
+  const url = `/api/studies/${study.id}/notes`;
+
+  function draw(answer) {
+    const current = answer.notes.filter((n) => !n.replaced && n.deleted_at == null).reverse();
+    const old = answer.notes.filter((n) => n.replaced || n.deleted_at != null).reverse();
+    study.notes = current.length;
+    onCount(current.length);
+    const mine = (n) => n.author === answer.me || answer.admin;
+    const row = (n, past) => h("div", { class: past ? "note old" : "note" },
+      h("div", { class: "note-head" }, h("b", null, n.author), " ", h("span", { class: "muted" }, formatTimestamp(n.ts)),
+        n.replaces ? h("span", { class: "muted" }, " ", lookup("(changed)")) : null,
+        n.replaced ? h("span", { class: "muted" }, " ", lookup("(earlier version)")) : null,
+        n.deleted_at ? h("span", { class: "muted" }, " ", t("(deleted by {user}, {date})", { user: n.deleted_by, date: formatTimestamp(n.deleted_at) })) : null),
+      h("div", { class: "note-text" }, n.text),
+      !past && mine(n) ? h("div", { class: "actions" },
+        h("button", { class: "btn small", type: "button", onclick: () => { editing = n.id; text.value = n.text; sync(); text.focus(); } }, "Change"),
+        h("button", {
+          class: "btn small danger", type: "button",
+          onclick: async () => {
+            if (!confirm(lookup("Delete this note? It stays in the history."))) return;
+            try { draw(await api("DELETE", `${url}/${n.id}`)); } catch (e) { toastError(e); }
+          },
+        }, "Delete")) : null);
+    list.replaceChildren(...[
+      current.length ? h("div", null, current.map((n) => row(n, false))) : h("p", { class: "muted" }, "No note on this study yet."),
+      old.length ? h("details", { class: "note-history" }, h("summary", null, t("History: {n} earlier versions and deleted notes", { n: old.length })), old.map((n) => row(n, true))) : null,
+    ].filter(Boolean));
+  }
+
+  const dialog = h("dialog", { class: "notes-dialog" }, h("form", {
+    class: "dialog-form",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      try {
+        draw(await api("POST", url, { text: text.value, replaces: editing }));
+        editing = null;
+        text.value = "";
+        sync();
+      } catch (e) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    },
+  },
+    h("h2", null, t("Notes: {patient}", { patient: formatName(study.patient_name) || study.patient_id || "" })),
+    h("p", { class: "muted" }, [formatDicomDate(study.study_date), study.study_description].filter(Boolean).join("  ·  ")),
+    list,
+    error,
+    text,
+    h("div", { class: "dialog-actions" },
+      cancel, save,
+      h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Close"))));
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  api("GET", url).then(draw).catch((e) => list.replaceChildren(h("div", { class: "empty" }, e.message)));
+}
+
+/** The Notes button of a study, with the number of its notes. */
+function notesButton(study) {
+  const badge = h("span", { class: "count-badge", hidden: !study.notes }, String(study.notes || ""));
+  const button = actionButton("button", "note", "Notes", "Notes on this study (with their history)", {
+    class: study.notes ? "btn small has-notes" : "btn small", type: "button",
+    onclick: () => openNotesDialog(study, (n) => {
+      badge.textContent = String(n);
+      badge.hidden = !n;
+      button.classList.toggle("has-notes", n > 0);
+    }),
+  });
+  button.append(badge);
+  return button;
+}
+
+/** "Today", "Yesterday", "Last 7 days", "Last 30 days", "Any date": fills the two date boxes. */
+function buildQuickDates(fromInput, toInput, onPick) {
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const ago = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return iso(d); };
+  const ranges = [["Today", 0, 0], ["Yesterday", 1, 1], ["Last 7 days", 6, 0], ["Last 30 days", 29, 0], ["Any date", null, null]];
+  const buttons = ranges.map(([label, from, to]) => {
+    const button = h("button", {
+      type: "button", class: "chip-toggle",
+      onclick: () => {
+        fromInput.value = from == null ? "" : ago(from);
+        toInput.value = to == null ? "" : ago(to);
+        mark();
+        onPick();
+      },
+    }, label);
+    button.range = () => (from == null ? ["", ""] : [ago(from), ago(to)]);
+    return button;
+  });
+  const mark = () => {
+    for (const b of buttons) {
+      const [from, to] = b.range();
+      b.setAttribute("aria-pressed", String(fromInput.value === from && toInput.value === to && !!(from || b === buttons[buttons.length - 1])));
+    }
+  };
+  fromInput.addEventListener("change", mark);
+  toInput.addEventListener("change", mark);
+  mark();
+  return h("div", { class: "field wide quick-dates" }, h("span", { class: "field-label" }, "Quick dates"), h("div", { class: "chips" }, buttons));
+}
+
+/** "Export CSV" of a studies search: every page of it (up to 5000 studies), as a spreadsheet. */
+async function exportSearchCsv(params, button) {
+  button.disabled = true;
+  try {
+    const url = `/api/studies/export.csv?${params}`;
+    const response = await fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "portal" } });
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new ApiError(translateMessage((data && data.error) || "") || t("Request failed ({status})", { status: response.status }), response.status);
+    }
+    const blob = await response.blob();
+    const link = h("a", { href: URL.createObjectURL(blob), download: `studies-${new Date().toISOString().slice(0, 10)}.csv` });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    if (response.headers.get("X-Export-Complete") === "false") toast("Only the first studies were exported: narrow the search to export the rest.", "info", 6000);
+  } catch (e) {
+    toastError(e);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/**
+ * Configuration > Recycle bin: the deleted studies and series kept for a while (restore, delete
+ * for good), and what the retention rule would delete.
+ */
+function buildRecycleView() {
+  const container = h("section", { class: "panel" }, h("div", { class: "loading" }, "Loading..."));
+  const retention = h("section", { class: "panel" });
+
+  async function load() {
+    try {
+      const bin = await api("GET", "/api/admin/recycle");
+      const head = h("p", { class: "muted" }, bin.days > 0
+        ? t("Deleted studies and series stay here for {days} days ({size} in all), then they are deleted for good. Settings > Features changes the number of days.", { days: bin.days, size: formatBytes(bin.total_size) })
+        : t("The recycle bin is switched off: deleting is final (Settings > Features). What it still holds ({size}) stays until it is deleted here.", { size: formatBytes(bin.total_size) }));
+      if (!bin.entries.length) {
+        container.replaceChildren(head, h("div", { class: "empty" }, "The recycle bin is empty."));
+        return;
+      }
+      container.replaceChildren(head, h("div", { class: "table-wrap" }, h("table", { class: "data" },
+        h("thead", null, h("tr", null, ["Deleted", "By", "Patient", "Study date", "What", "Size", "Leaves the bin", "Actions"].map((c) => h("th", { class: c === "Size" ? "num" : (c === "Actions" ? "num" : null) }, c)))),
+        h("tbody", null, bin.entries.map((e) => h("tr", null,
+          h("td", null, formatTimestamp(e.deleted_at)),
+          h("td", null, e.reason === "retention" ? h("span", { class: "chip" }, "retention") : e.deleted_by),
+          h("td", null, h("span", { class: "patient" }, formatName(e.patient_name) || dash()), e.patient_id ? h("div", { class: "sub" }, e.patient_id) : null),
+          h("td", null, formatDicomDate(e.study_date) || dash()),
+          h("td", null, h("span", { class: "chip" }, e.level === "series" ? "series" : "study"), " ", e.description || dash(),
+            e.labels.length ? h("div", null, labelChips(e.labels)) : null,
+            severalServers() ? h("div", { class: "sub" }, serverName(e.server)) : null),
+          h("td", { class: "num" }, formatBytes(e.size)),
+          h("td", null, e.expires_at ? formatTimestamp(e.expires_at) : dash()),
+          h("td", null, h("div", { class: "actions" },
+            h("button", {
+              class: "btn small", type: "button",
+              onclick: async (event) => {
+                const button = event.currentTarget;
+                button.disabled = true;
+                try {
+                  await api("POST", `/api/admin/recycle/${e.id}/restore`);
+                  toast("Restored: it is back in the archive.");
+                  window.dispatchEvent(new Event("portal-archive-changed"));
+                  load();
+                } catch (err) { toastError(err); button.disabled = false; }
+              },
+            }, "Restore"),
+            h("button", {
+              class: "btn small danger", type: "button",
+              onclick: async () => {
+                if (!confirm(lookup("Delete it for good? It cannot be restored afterwards."))) return;
+                try { await api("DELETE", `/api/admin/recycle/${e.id}`); toast("Deleted for good."); load(); } catch (err) { toastError(err); }
+              },
+            }, "Delete for good")))))))));
+    } catch (e) {
+      container.replaceChildren(h("div", { class: "empty" }, e.message));
+    }
+  }
+
+  async function loadRetention() {
+    retention.replaceChildren(h("h3", null, "Retention"), h("div", { class: "loading" }, "Loading..."));
+    try {
+      const r = await api("GET", "/api/admin/retention");
+      if (!r.enabled) {
+        retention.replaceChildren(h("h3", null, "Retention"),
+          h("p", { class: "muted" }, "Off: studies are kept for ever. Settings > Features can delete the studies older than a number of years automatically (through the recycle bin)."));
+        return;
+      }
+      const total = r.servers.reduce((n, s) => n + (s.count || 0), 0);
+      retention.replaceChildren(h("h3", null, "Retention"),
+        h("p", null, t("Studies dated before {date} are deleted once a day, through the recycle bin ({years} years).", { date: formatDicomDate(r.before), years: r.years }),
+          r.keep_label ? [" ", t("Studies with the label {label} are kept.", { label: r.keep_label })] : null),
+        h("p", null, h("b", null, t("{n} studies would be deleted now.", { n: total }))),
+        r.servers.map((s) => h("div", null,
+          severalServers() ? h("h4", null, s.label) : null,
+          s.error ? h("p", { class: "form-error" }, s.error) : null,
+          s.examples && s.examples.length
+            ? h("ul", { class: "plain" }, s.examples.map((x) => h("li", null, `${formatDicomDate(x.study_date)}  ${formatName(x.patient_name)} (${x.patient_id})  ${x.study_description || ""}`)))
+            : null)),
+        h("div", { class: "filter-actions" },
+          h("button", {
+            class: "btn danger", type: "button", disabled: total === 0,
+            onclick: async (event) => {
+              if (!confirm(t("Delete the {n} expired studies now (through the recycle bin)?", { n: total }))) return;
+              const button = event.currentTarget;
+              button.disabled = true;
+              try {
+                const done = await api("POST", "/api/admin/retention/run");
+                toast(t("{n} studies deleted.", { n: done.deleted }));
+                load();
+                loadRetention();
+              } catch (e) { toastError(e); button.disabled = false; }
+            },
+          }, "Apply now")));
+    } catch (e) {
+      retention.replaceChildren(h("h3", null, "Retention"), h("div", { class: "empty" }, e.message));
+    }
+  }
+
+  load();
+  loadRetention();
+  return h("div", { class: "view" },
+    h("div", { class: "page-head" }, h("h2", null, "Recycle bin"),
+      h("button", { class: "btn", type: "button", onclick: () => { load(); loadRetention(); } }, "Refresh")),
+    container, retention);
+}
+
 /** The "Audit log" tab: who did what, newest first. */
 /** Filters the Audit log opens with (set by "Access history" of a study, then forgotten). */
 let auditPreset = null;
@@ -5947,7 +6111,7 @@ async function openInstancesDialog(series) {
   function showImage(image) {
     const actions = h("div", { class: "actions" },
       image.is_pdf && can("visualize") ? h("a", { class: "btn small", href: `/api/instances/${image.id}/pdf`, target: "_blank", rel: "noopener" }, "Open the PDF") : null,
-      h("button", { class: "btn small", type: "button", onclick: () => showTags(image) }, "DICOM tags"),
+      mayTags() ? h("button", { class: "btn small", type: "button", onclick: () => showTags(image) }, "DICOM tags") : null,
       can("download") && opts().single_file ? h("a", { class: "btn small", href: `/api/instances/${image.id}/download` }, "Download this file") : null,
       opts().delete ? h("button", {
         class: "btn small danger", type: "button",

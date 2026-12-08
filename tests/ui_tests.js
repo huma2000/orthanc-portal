@@ -423,6 +423,7 @@ async function newLink(admin, body) {
   await sleep(1000);
   await until(() => reader.$("tr.study"), 6000);
   check("read-only account: the list, no Download, no Share, no viewers, no previews", reader.$$("tr.study").length === 1 && !reader.$("details.menu") && !reader.button(reader.$("tr.study"), "Share...") && !reader.button(reader.$("tr.study"), "Weasis") && !reader.$(".thumb"));
+  check("...the study description is plain text, not a link to the DICOM details (no 'tags' permission)", !reader.$("tr.study .link-button"));
 
   console.log("--- labels, sorting, the patient's other studies, links, live search, endless lists, chosen columns");
   const findLog = () => JSON.parse(fs.readFileSync(path.join(LOGS, "find.log"), "utf8").trim().split("\n").pop());
@@ -505,6 +506,25 @@ async function newLink(admin, body) {
   tagFilter.value = "modality"; tagFilter.dispatchEvent(new f.window.Event("input"));
   check("...the filter box narrows them", f.$$("dialog .tags-table tbody tr").length === 1, String(f.$$("dialog .tags-table tbody tr").length));
   f.$("dialog").close();
+
+  // DICOM details: a click on the study description opens the page, the series open on demand.
+  f.click(f.$("tr.study td .link-button")); await until(() => f.$(".dicom-view table.dicom-tags tbody tr"), 6000);
+  const studyTags = f.$(".dicom-view table.dicom-tags").textContent;
+  check("DICOM details: a click on the study description opens the page with the study's tags", /PatientID/.test(studyTags) && /P-001/.test(studyTags), studyTags.slice(0, 200));
+  check("...its series are listed, closed", f.$$(".dicom-series details").length === 2 && !f.$(".dicom-series details[open]"), String(f.$$(".dicom-series details").length));
+  const part = f.$(".dicom-series details");
+  part.open = true; part.dispatchEvent(new f.window.Event("toggle"));
+  await until(() => part.querySelector("table.dicom-tags tbody tr"), 6000);
+  check("...a series opened shows its tags", /SeriesInstanceUID/.test(part.textContent), part.textContent.slice(0, 200));
+  const dicomFilter = f.$(".dicom-filter input");
+  dicomFilter.value = "modality"; dicomFilter.dispatchEvent(new f.window.Event("input"));
+  check("...one filter for every table", f.$$(".dicom-view table.dicom-tags tbody td.mono").length === 1, f.$(".dicom-view").textContent.slice(0, 300));
+  check("...no icon of its own: the Search icon stays lit", f.tabs().every((n) => n !== "DICOM details") && /Search/.test(f.$(".side-btn[aria-current=page]").getAttribute("aria-label")));
+  f.click(f.button(f.$(".dicom-view .page-head"), "Back")); await until(() => f.$("tr.study"), 6000);
+  check("...Back returns to the search", !!f.$("tr.study") && !f.$(".dicom-view"));
+  f.click(f.$("tr.study .twisty")); await until(() => f.$("tr.series-row .link-button"), 6000);
+  f.click(f.$("tr.series-row .link-button")); await until(() => f.$(".dicom-series details[open] table.dicom-tags tbody tr"), 6000);
+  check("...a click on a series description opens the page with that series open", !!f.$(".dicom-series details[open]"));
   f.window.close();
 
   await admin.call("PUT", "/api/admin/settings", { labels_enabled: false, bulk_actions: false, date_format: "dmy", name_format: "first_last" });

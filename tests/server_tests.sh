@@ -44,7 +44,7 @@ newlink() {
 
 echo "== two doors: the staff portal (intranet) and the internet listener (invitation links only)"
 ME=$(body $F $A /api/me)
-ok "intranet admin has all twelve permissions" "$(echo $ME | py "','.join(d['permissions'])")" "read,visualize,upload,download,send,share,admin,labels,delete,edit,retrieve,worklists"
+ok "intranet admin has all thirteen permissions" "$(echo $ME | py "','.join(d['permissions'])")" "read,visualize,upload,download,send,share,admin,labels,delete,edit,retrieve,worklists,tags"
 hasnt "accounts no longer have a remote/full 'scope'" "$ME" '"scope"'
 ok "share is a permission that needs 'read' (400 without it)" "$(code $F $A POST /api/admin/users -H "$J" -d '{"username":"badshare","password":"BadSharePass123","permissions":["share"]}')" "400"
 ok "the Exporter and Clinical roles include share" "$(body $F $A /api/admin/settings | py "[ 'share' in r['permissions'] for r in d['settings']['roles'] if r['key'] in ('exporter','clinical')]")" "[True, True]"
@@ -854,8 +854,9 @@ mkuser editor  EditorPass123 '"read","edit"'
 mkuser fetcher FetcherPass123 '"read","retrieve"'
 mkuser planner PlannerPass123 '"worklists"'
 mkuser getter  GetterPass123 '"read","visualize","download"'
+mkuser tagger  TaggerPass123 '"read","tags"'
 DL=$(login $F deleter DeleterPass123); ED=$(login $F editor EditorPass123); FE=$(login $F fetcher FetcherPass123)
-PL=$(login $F planner PlannerPass123); GT=$(login $F getter GetterPass123)
+PL=$(login $F planner PlannerPass123); GT=$(login $F getter GetterPass123); TG=$(login $F tagger TaggerPass123)
 feat() { body $F $1 /api/me | py "$2"; }
 ok "the risky features are off by default" "$(feat $A "' '.join(str(d['features']['options'][k]) for k in ('delete','modify','anonymize','add_series','retrieve','worklists','raw_api'))")" "False False False False False False False"
 ok "...the harmless ones on (bulk, images, one link for several studies, jobs, system)" "$(feat $A "' '.join(str(d['features']['options'][k]) for k in ('bulk','instances','multi_share','jobs_page','system_page','labels'))")" "True True True True True True"
@@ -866,14 +867,27 @@ ok "a permission that needs 'read' is refused without it (400)" "$(code $F $A PO
 echo "-- images, tags, PDF, single files"
 ok "the images of a series (read)" "$(body $F $RD /api/series/$SERIES_ID/instances | py "','.join(i['id']+':'+i['number'] for i in d)")" "a1:1,a2:2,a3:3"
 ok "...each says whether it is a PDF" "$(body $F $RD /api/series/$SERIES_ID/instances | py "str(d[0]['is_pdf'])")" "False"
-ok "the DICOM tags of an image (read)" "$(body $F $RD /api/instances/$INST/tags | py "d['0010,0010']['Value']")" "DOE^JOHN"
+ok "the DICOM tags of an image need the 'tags' permission (403 for read only)" "$(code $F $RD GET /api/instances/$INST/tags)" "403"
+ok "...with it: the tags" "$(body $F $TG /api/instances/$INST/tags | py "d['0010,0010']['Value']")" "DOE^JOHN"
+ok "...an administrator too" "$(code $F $A GET /api/instances/$INST/tags)" "200"
+ok "the 'tags' permission is offered in the users screen" "$(body $F $A /api/admin/users | py "'tags' in [p['key'] for p in d['permissions']]")" "True"
+ok "...it needs 'read' (400)" "$(code $F $A POST /api/admin/users -H "$J" -d '{"username":"badtags","password":"BadTagsPass123","permissions":["tags"]}')" "400"
+ok "DICOM details of a study: the tags its images share" "$(body $F $TG /api/studies/$SID/tags | py "d['0010,0020']['Value']+' '+d['0008,1032']['Type']")" "P-001 Sequence"
+ok "...not a tag that differs from image to image, nor the pixel data" "$(body $F $TG /api/series/$SERIES_ID/tags | py "str('0020,0013' in d)+' '+str('7fe0,0010' in d)")" "False False"
+[ -f "$WORK/shared_tags.log" ] && R=yes || R=no
+ok "...a few images are read, not Orthanc's shared-tags (which reads every file)" "$R" "no"
+ok "DICOM details of a series" "$(body $F $TG /api/series/$SERIES_ID/tags | py "d['0008,0060']['Value']")" "CT"
+ok "...need the 'tags' permission (403 for read only)" "$(code $F $RD GET /api/studies/$SID/tags)/$(code $F $RD GET /api/series/$SERIES_ID/tags)" "403/403"
+ok "...an unknown study or series (404)" "$(code $F $TG GET /api/studies/00000000-00000000-00000000-00000000-00000000/tags)/$(code $F $TG GET /api/series/00000000-00000000-00000000-00000000-00000000/tags)" "404/404"
+ok "...a bad id is refused (400)" "$(code $F $TG GET '/api/studies/..%2Fsystem/tags')" "400"
+has "...looking at them is in the audit log" "$(body $F $A '/api/admin/audit?action=view_tags&limit=5')" "P-001"
 ok "an image's picture needs visualize (403 for read only)" "$(code $F $RD GET /api/instances/$INST/preview)" "403"
 ok "...with visualize: a JPEG" "$(curl -s -o /dev/null -w '%{content_type}' -H "Cookie: portal_session=$V" $F/api/instances/$INST/preview)" "image/jpeg"
 ok "a PDF report opens in the browser (inline)" "$(curl -s -D - -o /dev/null -H "Cookie: portal_session=$V" $F/api/instances/$INST/pdf | grep -i '^content-disposition' | tr -d '\r')" "content-disposition: inline; filename=\"report.pdf\""
 ok "one DICOM file needs download (403 for a viewer)" "$(code $F $V GET /api/instances/$INST/download)" "403"
 ok "...with download: the file" "$(body $F $GT /api/instances/$INST/download)" "DICM-one-file"
 has "...recorded in the audit log" "$(body $F $A '/api/admin/audit?limit=5')" "download_instance"
-ok "a bad instance id is refused (400)" "$(code $F $RD GET '/api/instances/..%2Fsystem/tags')" "400"
+ok "a bad instance id is refused (400)" "$(code $F $TG GET '/api/instances/..%2Fsystem/tags')" "400"
 put $A '{"instance_browser":false,"single_file_download":false}' > /dev/null
 ok "switched off: no images list (403)" "$(code $F $RD GET /api/series/$SERIES_ID/instances)" "403"
 ok "...no single files (403)" "$(code $F $GT GET /api/instances/$INST/download)" "403"
@@ -977,6 +991,13 @@ ok "...with their address, never their account" "$(body $F $S /api/modalities | 
 ok "send to a peer: Orthanc's peer store" "$(body $F $S /api/studies/$SID/send -X POST -H "$J" -d '{"target":"peer:branch"}' > /dev/null; tail -1 "$WORK/store.log" | py "d.get('peer','')+' '+str(d['Synchronous'])")" "branch False"
 ok "send to a DICOMweb server: STOW-RS" "$(body $F $S /api/studies/$SID/send -X POST -H "$J" -d '{"target":"dicomweb:cloud"}' > /dev/null; tail -1 "$WORK/dicomweb_client.log" | py "d['server']+' '+d['action']")" "cloud stow"
 ok "...both show in Transfers" "$(body $F $S /api/transfers | py "','.join(t['target'] for t in d[:2])")" "dicomweb:cloud,peer:branch"
+ok "send ONE series to a DICOM node: a job" "$(body $F $S /api/series/$SER/send -X POST -H "$J" -d '{"target":"ris"}' | py "len(d['job_id']) > 5")" "True"
+ok "...Orthanc is given that series only, as a background job" "$(tail -1 "$WORK/store.log" | py "(d['Resources'], d['Synchronous'])")" "(['$SER'], False)"
+has "...in the Transfers list, named with its study and its series" "$(body $F $S /api/transfers | py "d[0]['label']")" " > CT"
+ok "...to a peer as well" "$(body $F $S /api/series/$SER/send -X POST -H "$J" -d '{"target":"peer:branch"}' > /dev/null; tail -1 "$WORK/store.log" | py "(d.get('peer'), d['Resources'])")" "('branch', ['$SER'])"
+has "...recorded in the audit log with the patient" "$(body $F $A '/api/admin/audit?action=send_series&limit=1')" "P-001"
+ok "...needs the send permission (403)" "$(code $F $V POST /api/series/$SER/send -H "$J" -d '{"target":"ris"}')" "403"
+ok "...an unknown destination or series (400 / 404)" "$(code $F $S POST /api/series/$SER/send -H "$J" -d '{"target":"../tools"}')/$(code $F $S POST /api/series/ffffffff-ffffffff-ffffffff-ffffffff-ffffffff/send -H "$J" -d '{"target":"ris"}')" "400/404"
 put $A '{"send_to_peers":false,"send_to_dicomweb":false}' > /dev/null
 ok "switched off: a peer is an unknown destination (400)" "$(code $F $S POST /api/studies/$SID/send -H "$J" -d '{"target":"peer:branch"}')" "400"
 
@@ -1035,7 +1056,7 @@ put $A '{"labels_enabled":true,"available_labels":[]}' > /dev/null
 body $F $A /api/studies/$SID/labels/vet-smith -X PUT > /dev/null; body $F $A /api/studies/$S2/labels/vet-smith -X DELETE > /dev/null
 ok "an account's labels must be valid label names (400)" "$(code $F $A POST /api/admin/users -H "$J" -d '{"username":"vetbad","password":"VetBadPass1234","permissions":["read"],"labels":["with space"]}')" "400"
 ok "...and at least one (400)" "$(code $F $A POST /api/admin/users -H "$J" -d '{"username":"vetbad","password":"VetBadPass1234","permissions":["read"],"labels":[]}')" "400"
-body $F $A /api/admin/users -X POST -H "$J" -d '{"username":"vet1","password":"VetOnePass123","permissions":["read","visualize","download","labels"],"labels":["vet-smith"]}' > /dev/null
+body $F $A /api/admin/users -X POST -H "$J" -d '{"username":"vet1","password":"VetOnePass123","permissions":["read","visualize","download","labels","tags"],"labels":["vet-smith"]}' > /dev/null
 VET=$(login $F vet1 VetOnePass123); VETID=$(body $F $VET /api/me | py "d['id']")
 ok "the account carries its labels" "$(body $F $VET /api/me | py "d['labels']")" "['vet-smith']"
 ok "its search finds the study with its label" "$(body $F $VET /api/studies | py "len(d['items'])")" "1"
@@ -1044,7 +1065,9 @@ ok "...nor 'without labels'" "$(body $F $VET '/api/studies?no_labels=true' | py 
 ok "the series search is not offered (403)" "$(code $F $VET GET /api/series)" "403"
 ok "the study with its label opens" "$(code $F $VET GET /api/studies/$SID/series)" "200"
 ok "...its series and images too" "$(code $F $VET GET /api/series/$SER/instances)/$(code $F $VET GET /api/instances/a1/tags)" "200/200"
+ok "...and its DICOM details" "$(code $F $VET GET /api/studies/$SID/tags)/$(code $F $VET GET /api/series/$SER/tags)" "200/200"
 ok "a study without its label does not exist for it (404)" "$(code $F $VET GET /api/studies/$S2/series)" "404"
+ok "...nor its DICOM details" "$(code $F $VET GET /api/studies/$S2/tags)" "404"
 ok "...nor its download" "$(code $F $VET GET /api/studies/$S2/download)" "404"
 ok "...while an administrator opens it" "$(code $F $A GET /api/studies/$S2/series)" "200"
 ok "viewer proxy: its study is readable" "$(code $F $VET GET /dicom-web/studies/$UID_/series)" "200"

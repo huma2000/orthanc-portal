@@ -4,7 +4,9 @@
 //! can be switched off in Settings > Features.
 //!
 //! * `GET /api/series/{id}/instances`   the images of a series: number, SOP class, whether it is a PDF (read)
-//! * `GET /api/instances/{id}/tags`     every DICOM tag of an image, as Orthanc's `/tags` (read)
+//! * `GET /api/instances/{id}/tags`     every DICOM tag of an image, as Orthanc's `/tags` (tags)
+//! * `GET /api/studies/{id}/tags`       the DICOM tags common to the images of a study (tags)
+//! * `GET /api/series/{id}/tags`        the DICOM tags common to the images of a series (tags)
 //! * `GET /api/instances/{id}/preview`  a PNG / JPEG picture of one image (visualize)
 //! * `GET /api/instances/{id}/pdf`      the PDF report encapsulated in an image (visualize)
 //! * `GET /api/instances/{id}/download` that one DICOM file (download, "single file download")
@@ -97,6 +99,7 @@ pub async fn instance_tags(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     user.require(Permission::Read)?;
+    user.require_or_admin(Permission::Tags)?;
     browser_on(&state)?;
     let (orthanc, resource) = crate::access::resolve(&state, &user, &id, crate::access::Level::Instance).await?;
     let id = resource.id.clone();
@@ -111,6 +114,101 @@ pub async fn instance_tags(
         true,
     );
     Ok(Json(tags))
+}
+
+/// The DICOM tags of a study (`/api/studies/{id}/tags`): those its images have in common
+/// (patient, study, equipment tags...). See [`common_tags`].
+pub async fn study_tags(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    shared_tags(&state, &user, &id, crate::access::Level::Study).await
+}
+
+/// The DICOM tags of a series (`/api/series/{id}/tags`), the same way.
+pub async fn series_tags(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    shared_tags(&state, &user, &id, crate::access::Level::Series).await
+}
+
+/// At most this many series of a study are looked at for its tags (one image each).
+const STUDY_TAG_SERIES: usize = 24;
+
+async fn shared_tags(
+    state: &AppState,
+    user: &crate::db::User,
+    id: &str,
+    level: crate::access::Level,
+) -> AppResult<Json<Value>> {
+    user.require(Permission::Read)?;
+    user.require_or_admin(Permission::Tags)?;
+    let study = matches!(level, crate::access::Level::Study);
+    let (orthanc, resource) = crate::access::resolve(state, user, id, level).await?;
+    let id = resource.id.clone();
+
+    // A few images stand for all of them. Orthanc's own "shared-tags" reads every file of the
+    // study (thousands for a CT, minutes on a big archive); here: the first, middle and last image
+    // of a series, or the first image of each series of a study.
+    let images: Vec<String> = if study {
+        let series = orthanc.get_json(&format!("/studies/{id}")).await?;
+        let series: Vec<String> = series["Series"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|s| s.as_str().map(str::to_string)).take(STUDY_TAG_SERIES).collect())
+            .unwrap_or_default();
+        let firsts = futures_util::future::join_all(series.iter().map(|s| {
+            let orthanc = &orthanc;
+            async move {
+                let found = orthanc.get_json(&format!("/series/{s}")).await.ok()?;
+                found["Instances"].as_array()?.first()?.as_str().map(str::to_string)
+            }
+        }))
+        .await;
+        firsts.into_iter().flatten().collect()
+    } else {
+        let series = orthanc.get_json(&format!("/series/{id}")).await?;
+        let all: Vec<&str> = series["Instances"].as_array().map(|l| l.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let mut picked: Vec<String> = Vec::new();
+        for i in [0, all.len() / 2, all.len().saturating_sub(1)] {
+            if let Some(image) = all.get(i) {
+                if !picked.iter().any(|p| p == image) {
+                    picked.push((*image).to_string());
+                }
+            }
+        }
+        picked
+    };
+    // An image id comes from Orthanc itself, but it still goes into a path: only plain ids.
+    let images: Vec<String> = images.into_iter().filter(|i| crate::util::is_valid_orthanc_id(i)).collect();
+    let tags = futures_util::future::join_all(
+        images.iter().map(|image| {
+            let orthanc = &orthanc;
+            async move { orthanc.get_json(&format!("/instances/{image}/tags?ignore-length=0")).await }
+        }),
+    )
+    .await;
+    let tags: Vec<Value> = tags.into_iter().collect::<Result<_, _>>()?;
+
+    let target = if study { crate::access::Target::Study(id) } else { crate::access::Target::Series(id) };
+    crate::access::record(state, &user.username, "view_tags", &orthanc, target, &resource.compound(), true);
+    Ok(Json(common_tags(&tags)))
+}
+
+/// The tags every one of `images` (Orthanc's `/instances/{id}/tags`) has, with the same value.
+/// The pixel data is left out (its value is never given anyway).
+fn common_tags(images: &[Value]) -> Value {
+    let Some((first, others)) = images.split_first() else { return json!({}) };
+    let Some(first) = first.as_object() else { return json!({}) };
+    let common: serde_json::Map<String, Value> = first
+        .iter()
+        .filter(|(tag, _)| tag.as_str() != "7fe0,0010")
+        .filter(|(tag, value)| others.iter().all(|other| other.get(tag.as_str()) == Some(*value)))
+        .map(|(tag, value)| (tag.clone(), value.clone()))
+        .collect();
+    Value::Object(common)
 }
 
 #[derive(Deserialize)]
@@ -274,4 +372,33 @@ pub fn study_file_name(template: &str, study: &StudySummary, id: &str) -> String
         ("id", short.as_str()),
     ];
     format!("{}.zip", crate::settings::download_name(template, &values))
+}
+
+#[cfg(test)]
+mod common_tags_tests {
+    use super::common_tags;
+    use serde_json::json;
+
+    #[test]
+    fn keeps_the_tags_every_image_has_with_the_same_value() {
+        let a = json!({
+            "0010,0010": {"Name": "PatientName", "Type": "String", "Value": "DOE^JOHN"},
+            "0020,0013": {"Name": "InstanceNumber", "Type": "String", "Value": "1"},
+            "0008,1032": {"Name": "ProcedureCodeSequence", "Type": "Sequence", "Value": [{"0008,0100": {"Name": "CodeValue", "Type": "String", "Value": "X"}}]},
+            "7fe0,0010": {"Name": "PixelData", "Type": "Null", "Value": null},
+            "0008,0070": {"Name": "Manufacturer", "Type": "String", "Value": "ACME"}
+        });
+        let b = json!({
+            "0010,0010": {"Name": "PatientName", "Type": "String", "Value": "DOE^JOHN"},
+            "0020,0013": {"Name": "InstanceNumber", "Type": "String", "Value": "2"},
+            "0008,1032": {"Name": "ProcedureCodeSequence", "Type": "Sequence", "Value": [{"0008,0100": {"Name": "CodeValue", "Type": "String", "Value": "X"}}]},
+            "7fe0,0010": {"Name": "PixelData", "Type": "Null", "Value": null}
+        });
+        let common = common_tags(&[a.clone(), b]);
+        let mut keys: Vec<&String> = common.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["0008,1032", "0010,0010"], "a value that differs, a tag one image lacks and the pixel data are left out");
+        assert_eq!(common_tags(&[a.clone()]).as_object().unwrap().len(), 4, "one image: all its tags but the pixel data");
+        assert_eq!(common_tags(&[]), json!({}));
+    }
 }

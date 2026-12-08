@@ -261,7 +261,7 @@ details.menu { position: relative; display: inline-block; }
 details.menu > summary { list-style: none; }
 details.menu > summary::-webkit-details-marker { display: none; }
 details.menu .menu-list {
-  position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; min-width: 15rem;
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 15rem;   /* app.js placeMenu() puts it over the page */
   background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; box-shadow: var(--shadow); padding: 0.3rem;
 }
 details.menu .menu-list a { display: block; padding: 0.45rem 0.6rem; border-radius: 5px; color: var(--ink); text-decoration: none; }
@@ -829,6 +829,11 @@ dialog.wide-dialog { width: min(1100px, calc(100vw - 2rem)); }
 /* Home page: "Recently viewed" above the recent studies (hidden while the list is empty) */
 .home:has(> .recently-viewed:not([hidden])) { grid-template-rows: auto minmax(180px, 1fr) auto auto; }
 .recently-viewed .recent-body { max-height: 16rem; }
+/* A study opened to show its series: its box takes the height it needs (the page scrolls instead),
+   so a study with many series can be read without scrolling inside a small box. */
+.simple-main > .home:has(tr.series-row:not([hidden])) { flex: none; grid-template-rows: none; grid-auto-rows: auto; }
+.recent:has(tr.series-row:not([hidden])) { grid-template-rows: auto auto; }
+.recent:has(tr.series-row:not([hidden])) > .recent-body { overflow: visible; max-height: none; }
 .recently-viewed .recent-head h2 { font-size: clamp(1.1rem, 2vw, 1.4rem); }
 /* Two-step sign-in: QR code, key, recovery codes */
 .two-factor-step { display: grid; gap: 0.8rem; }
@@ -907,3 +912,18 @@ td.small { font-size: 0.85em; }
 .note-history summary { cursor: pointer; margin: 0.4rem 0; }
 /* "Today", "Last 7 days"... of the search pages. */
 .quick-dates .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+
+/* DICOM details page: every tag of a study and of its series */
+.dicom-facts { margin: 0; font-size: 1.05rem; }
+.dicom-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
+.dicom-filter input { max-width: 24rem; }
+.dicom-filter .muted { font-size: 0.85rem; }
+.dicom-view > h2 { margin: 0.5rem 0 0; }
+.panel.dicom-part > h2 { margin: 0; padding: 0.9rem 1rem 0.6rem; }
+.dicom-series { display: grid; gap: 0.6rem; }
+details.dicom-part > summary { cursor: pointer; padding: 0.75rem 1rem; }
+details.dicom-part[open] > summary { border-bottom: 1px solid var(--line); }
+.dicom-series-title { font-weight: 600; }
+table.dicom-tags td:first-child { width: 7.5rem; }
+table.dicom-tags td:nth-child(2) { width: 18rem; }
+.dicom-view > .panel { margin-top: 0; }

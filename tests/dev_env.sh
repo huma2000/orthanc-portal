@@ -64,7 +64,7 @@ seed() {
   api -X PUT "$F/api/admin/settings" -o /dev/null -d "{\"portal_name\":\"Demo Imaging Centre\",\"share_public_url\":\"$GUEST_URL\"}"
   api -X POST "$F/api/admin/users" -o /dev/null -d '{"username":"reception","password":"ReceptionPass123","permissions":["read","visualize","upload"],"role":"contributor"}'
   api -X POST "$F/api/admin/users" -o /dev/null -d '{"username":"viewer","password":"ViewerPass123","permissions":["read","visualize"],"role":"viewer"}'
-  api -X POST "$F/api/admin/users" -o /dev/null -d '{"username":"doctor","password":"DoctorPass123","permissions":["read","visualize","download","send","share"],"role":"exporter"}'
+  api -X POST "$F/api/admin/users" -o /dev/null -d '{"username":"doctor","password":"DoctorPass123","permissions":["read","visualize","download","send","share","tags"],"role":"exporter"}'
   servers
   # May only use the Research server (Settings > Users > Servers this account can use).
   api -X POST "$F/api/admin/users" -o /dev/null -d '{"username":"researcher","password":"ResearcherPass123","permissions":["read","visualize","download"],"servers":["research"]}'
@@ -260,7 +260,7 @@ Test environment running.
   admin / AdminPass123           everything (Configuration is here)
   reception / ReceptionPass123   read, visualize, upload
   viewer / ViewerPass123         read, visualize
-  doctor / DoctorPass123         read, visualize, download, send, share
+  doctor / DoctorPass123         read, visualize, download, send, share, tags
   researcher / ResearcherPass123 read, visualize, download - the Research server only
 
 Logs and database: $DIR

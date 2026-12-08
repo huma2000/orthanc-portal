@@ -8,6 +8,7 @@
 //! * `GET  /api/modalities`          destinations: `{ id, kind, aet, host, port, url, description }`.
 //!   A DICOM node's id is its alias; a peer is `peer:<name>`, a DICOMweb server `dicomweb:<name>`.
 //! * `POST /api/studies/{id}/send`   start sending a study: body `{ "target": "<id>" }`
+//! * `POST /api/series/{id}/send`    start sending one series of a study, the same way
 //! * `POST /api/send`                send several studies: `{ "target", "studies": [...] }` (one transfer each)
 //! * `GET  /api/transfers`           recent transfers (and retrievals) with their live state
 //!
@@ -132,16 +133,7 @@ pub(crate) async fn start_send(
             .take(160)
             .collect();
 
-    let job_id = match node.kind {
-        "dicom" => orthanc.store_to_modality(&node.id, id).await?,
-        kind => {
-            let name = node.id.split_once(':').map(|(_, n)| n).unwrap_or_default();
-            let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
-            let path =
-                if kind == "peer" { format!("/peers/{name}/store") } else { format!("/dicom-web/servers/{name}/stow") };
-            orthanc.start_job(&path, &json!({ "Resources": [id], "Synchronous": false })).await?
-        }
-    };
+    let job_id = store_job(&orthanc, node, id).await?;
     // The transfer remembers the study as `key:id`: its job is followed on that server.
     let transfer_id = state.db.add_transfer(username, &study_ref.compound(), &label, &node.id, &job_id, "send")?;
     state.db.audit_access(
@@ -152,6 +144,21 @@ pub(crate) async fn start_send(
         Some(&study.study_instance_uid),
     );
     Ok((transfer_id, job_id))
+}
+
+/// Starts the Orthanc job that sends one resource (a study or a series: Orthanc takes either) to
+/// `node`. Gives the job's id.
+async fn store_job(orthanc: &OrthancClient, node: &ModalityNode, id: &str) -> AppResult<String> {
+    match node.kind {
+        "dicom" => orthanc.store_to_modality(&node.id, id).await,
+        kind => {
+            let name = node.id.split_once(':').map(|(_, n)| n).unwrap_or_default();
+            let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
+            let path =
+                if kind == "peer" { format!("/peers/{name}/store") } else { format!("/dicom-web/servers/{name}/stow") };
+            orthanc.start_job(&path, &json!({ "Resources": [id], "Synchronous": false })).await
+        }
+    }
 }
 
 /// The destination called `target` of one Orthanc server, if the user may send there.
@@ -178,6 +185,53 @@ pub async fn send_study(
     let (orthanc, study) = crate::access::resolve(&state, &user, &id, crate::access::Level::Study).await?;
     let node = find_destination(&state, &orthanc, &study.server, &req.target).await?;
     let (transfer_id, job_id) = start_send(&state, &user.username, Some(&user), &node, &study.compound()).await?;
+    Ok(Json(json!({ "transfer_id": transfer_id, "job_id": job_id })))
+}
+
+/// Sends one series of a study (only its images), to the same destinations as a study. The
+/// Transfers list shows it as "<patient> | <date> | <study> > <modality> <series>".
+pub async fn send_series(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<SendRequest>,
+) -> AppResult<Json<Value>> {
+    user.require(Permission::Send)?;
+    let (orthanc, series) = crate::access::resolve(&state, &user, &id, crate::access::Level::Series).await?;
+    let node = find_destination(&state, &orthanc, &series.server, &req.target).await?;
+
+    // What is sent: the study it belongs to, and the series' own tags (from the list of the
+    // study's series: `GET /series/{id}` would also bring the id of every image).
+    let study_json = orthanc.get_json(&format!("/series/{}/study", series.id)).await?;
+    let study = StudySummary::from_orthanc(&study_json);
+    let listed = orthanc
+        .find(&json!({ "Level": "Series", "Query": {}, "ParentStudy": study.id, "ResponseContent": ["MainDicomTags"] }))
+        .await
+        .unwrap_or_default();
+    let tags = listed.iter().find(|s| s["ID"].as_str() == Some(series.id.as_str())).map(|s| &s["MainDicomTags"]);
+    let tag = |name: &str| tags.and_then(|t| t[name].as_str()).unwrap_or_default().to_string();
+    let series_text = format!("{} {}", tag("Modality"), tag("SeriesDescription")).trim().to_string();
+    let series_text = if series_text.is_empty() { format!("series {}", tag("SeriesNumber")) } else { series_text };
+    let label: String = format!(
+        "{} | {} | {} > {series_text}",
+        study.patient_name.replace('^', " "),
+        study.study_date,
+        study.study_description
+    )
+    .chars()
+    .take(160)
+    .collect();
+
+    let job_id = store_job(&orthanc, &node, &series.id).await?;
+    // Remembered as `key:id` of the series: its job is followed on that server.
+    let transfer_id = state.db.add_transfer(&user.username, &series.compound(), &label, &node.id, &job_id, "send")?;
+    state.db.audit_access(
+        &user.username,
+        "send_series",
+        &format!("{label} -> {} (job {job_id})", node.id),
+        Some(&study.patient_id),
+        Some(&study.study_instance_uid),
+    );
     Ok(Json(json!({ "transfer_id": transfer_id, "job_id": job_id })))
 }
 
