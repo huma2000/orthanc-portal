@@ -262,7 +262,7 @@ async function newLink(admin, body) {
   guest.submit(guest.$("form.share-password"));
   await until(() => guest.$("dl.share-details"));
   const details = guest.$("dl.share-details").textContent;
-  check("the right password (typed in lower case, with spaces) shows the study", /DOE, JOHN/.test(details) && /P-001/.test(details) && /2024/.test(details) && /May/.test(details), details);
+  check("the right password (typed in lower case, with spaces) shows the study", /DOE, JOHN/.test(details) && /P-001/.test(details) && /17-05-2024/.test(details), details);
   check("study description, accession and modalities are shown", /CT CHEST/.test(details) && /ACC1/.test(details) && /CT/.test(details) && /SR/.test(details));
   check("the description is plain text: nothing from the server was run", /<script>alert\(1\)<\/script>/.test(details) && guest.$$("script").length === 0 && guest.errors.length === 0);
   const seriesRows = guest.$$("table.data tbody tr");
@@ -522,6 +522,7 @@ async function newLink(admin, body) {
   check("...no icon of its own: the Search icon stays lit", f.tabs().every((n) => n !== "DICOM details") && /Search/.test(f.$(".side-btn[aria-current=page]").getAttribute("aria-label")));
   f.click(f.button(f.$(".dicom-view .page-head"), "Back")); await until(() => f.$("tr.study"), 6000);
   check("...Back returns to the search", !!f.$("tr.study") && !f.$(".dicom-view"));
+  check("dates are written 17-05-2024 by default", /17-05-2024/.test(f.$("tr.study").textContent), f.$("tr.study").textContent);
   f.click(f.$("tr.study .twisty")); await until(() => f.$("tr.series-row .link-button"), 6000);
   f.click(f.$("tr.series-row .link-button")); await until(() => f.$(".dicom-series details[open] table.dicom-tags tbody tr"), 6000);
   check("...a click on a series description opens the page with that series open", !!f.$(".dicom-series details[open]"));
@@ -537,7 +538,7 @@ async function newLink(admin, body) {
   check("dates follow the chosen format (17/05/2024)", /17\/05\/2024/.test(f.$("tr.study").textContent), f.$("tr.study").textContent);
   check("...names too (JOHN DOE)", /JOHN DOE/.test(f.$("tr.study").textContent));
   f.window.close();
-  await admin.call("PUT", "/api/admin/settings", { labels_enabled: true, bulk_actions: true, date_format: "iso", name_format: "last_first" });
+  await admin.call("PUT", "/api/admin/settings", { labels_enabled: true, bulk_actions: true, date_format: "dmy_dashes", name_format: "last_first" });
 
   await admin.call("PUT", "/api/admin/settings", { allow_delete: true, allow_modify: true, allow_anonymize: true, allow_add_series: true,
     query_retrieve: true, worklists_enabled: true, stone_viewer: "on", ohif_modes: ["viewer", "mpr"] });

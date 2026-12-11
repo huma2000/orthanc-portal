@@ -61,8 +61,10 @@ pub enum OhifMode {
 #[serde(rename_all = "snake_case")]
 pub enum DateFormat {
     /// 2024-05-17
-    #[default]
     Iso,
+    /// 17-05-2024 (the default)
+    #[default]
+    DmyDashes,
     /// 17/05/2024
     Dmy,
     /// 05/17/2024
@@ -71,6 +73,30 @@ pub enum DateFormat {
     DmyDots,
     /// 17 May 2024
     Long,
+}
+
+impl DateFormat {
+    /// A DICOM date (`YYYYMMDD`) written this way; anything else is returned unchanged.
+    pub fn write(self, dicom: &str, lang: Language) -> String {
+        if dicom.len() != 8 || !dicom.bytes().all(|b| b.is_ascii_digit()) {
+            return dicom.to_string();
+        }
+        let (y, m, d) = (&dicom[..4], &dicom[4..6], &dicom[6..]);
+        match self {
+            DateFormat::Iso => format!("{y}-{m}-{d}"),
+            DateFormat::DmyDashes => format!("{d}-{m}-{y}"),
+            DateFormat::Dmy => format!("{d}/{m}/{y}"),
+            DateFormat::Mdy => format!("{m}/{d}/{y}"),
+            DateFormat::DmyDots => format!("{d}.{m}.{y}"),
+            DateFormat::Long => {
+                const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                const ES: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"];
+                let months = if matches!(lang, Language::Es) { ES } else { EN };
+                let month = m.parse::<usize>().ok().and_then(|n| months.get(n.wrapping_sub(1))).copied().unwrap_or(m);
+                format!("{} {month} {y}", d.trim_start_matches('0'))
+            }
+        }
+    }
 }
 
 /// How patient names are written (DICOM stores `DOE^JOHN`).
@@ -1216,7 +1242,7 @@ impl Settings {
             meddream_url: String::new(),
             ohif_modes: default_ohif_modes(),
             download_name_template: default_download_name(),
-            date_format: DateFormat::Iso,
+            date_format: DateFormat::DmyDashes,
             name_format: NameFormat::LastFirst,
             language: Language::En,
             custom_css: String::new(),
@@ -2628,6 +2654,14 @@ mod tests {
         assert!(!ok(json!({ "custom_css": "body { background: u\\72l(http://x) }" })), "a CSS escape");
         assert!(!ok(json!({ "custom_css": "body { background: image-set('http://x' 1x) }" })));
         assert!(!ok(json!({ "date_format": "yyyy" })));
+        assert_eq!(Settings::defaults().date_format, DateFormat::DmyDashes, "17-05-2024 by default");
+        assert!(ok(json!({ "date_format": "dmy_dashes" })));
+        let write = |f: DateFormat, lang| f.write("20240507", lang);
+        assert_eq!(write(DateFormat::DmyDashes, Language::En), "07-05-2024");
+        assert_eq!(write(DateFormat::Iso, Language::En), "2024-05-07");
+        assert_eq!(write(DateFormat::Mdy, Language::En), "05/07/2024");
+        assert_eq!(write(DateFormat::Long, Language::Es), "7 may 2024");
+        assert_eq!(DateFormat::DmyDashes.write("2024", Language::En), "2024", "not a full date: unchanged");
         assert!(ok(json!({ "language": "es" })) && ok(json!({ "language": "en" })));
         assert!(!ok(json!({ "language": "fr" })), "only the languages the portal has");
         assert_eq!(Language::parse(" es-ES "), Some(Language::Es));

@@ -441,6 +441,7 @@ fn notify(state: &AppState, rule: &ForwardRule, id: &str, study: &StudyFacts, se
         labels: &study.labels,
         link,
         lang: settings.language,
+        date_format: settings.date_format,
         // Named only when there are several servers.
         server: if !settings.orthanc_servers.is_empty() { server.label.as_str() } else { "" },
     }

@@ -690,6 +690,8 @@ pub struct RuleNotice<'a> {
     /// The study in the staff portal, when its address is known (Settings > `public_base_url`).
     pub link: Option<String>,
     pub lang: Language,
+    /// How the study date is written (Settings > Appearance).
+    pub date_format: crate::settings::DateFormat,
     /// The name of the Orthanc server it arrived on (empty with a single server).
     pub server: &'a str,
 }
@@ -699,10 +701,7 @@ impl RuleNotice<'_> {
     pub fn email(&self) -> (String, String) {
         // DICOM texts go in the subject too: no line breaks or other control characters.
         let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
-        let date = match self.date.len() {
-            8 if self.date.is_ascii() => format!("{}-{}-{}", &self.date[..4], &self.date[4..6], &self.date[6..]),
-            _ => clean(self.date),
-        };
+        let date = clean(&self.date_format.write(self.date, self.lang));
         let modalities = self.modalities.join(", ");
         let es = matches!(self.lang, Language::Es);
         let rows = [

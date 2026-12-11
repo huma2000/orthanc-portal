@@ -1186,10 +1186,11 @@ ok "...no putting labels on (403)" "$(code $F $A PUT /api/studies/$SID/labels/ur
 ok "...a label filter in an old link is ignored" "$(body $F $V '/api/studies?labels=urgent' > /dev/null; tail -1 "$WORK/find.log" | py "str('Labels' in d)")" "False"
 ok "...the users are told" "$(feat $V "str(d['features']['options']['labels'])")" "False"
 put $A '{"labels_enabled":true}' > /dev/null
+ok "dates are written 17-05-2024 by default" "$(curl -s $G/api/public | py "d['format']['date']")" "dmy_dashes"
 put $A '{"date_format":"dmy","name_format":"first_last"}' > /dev/null
 ok "the date and name formats reach every user" "$(feat $V "d['features']['format']['date']+' '+d['features']['format']['name']")" "dmy first_last"
 ok "...and the invitation page" "$(curl -s $G/api/public | py "d['format']['date']")" "dmy"
-put $A '{"date_format":"iso","name_format":"last_first"}' > /dev/null
+put $A '{"date_format":"dmy_dashes","name_format":"last_first"}' > /dev/null
 ok "no custom CSS: no extra style sheet" "$(curl -s $F/ | grep -c 'custom.css')" "0"
 put $A '{"custom_css":".simple-head { border-bottom: 3px solid #c00; }"}' > /dev/null
 has "custom CSS: the page links it" "$(curl -s $F/)" "/branding/custom.css?v="

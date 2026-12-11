@@ -178,19 +178,29 @@ function formatName(raw) {
   return format().name === "first_last" ? `${parts.slice(1).join(" ")} ${parts[0]}` : `${parts[0]}, ${parts.slice(1).join(" ")}`;
 }
 
-/**
- * DICOM date 20240517 -> "17 May 2024" in the visitor's language, or the practice's own format
- * when it chose one other than the default.
- */
+/** Year, month, day ("2024", "05", "17") written as the practice chose (17-05-2024 by default). */
+function writeDate(y, m, d) {
+  switch (format().date) {
+    case "iso": return `${y}-${m}-${d}`;
+    case "dmy": return `${d}/${m}/${y}`;
+    case "mdy": return `${m}/${d}/${y}`;
+    case "dmy_dots": return `${d}.${m}.${y}`;
+    case "long": return new Date(Number(y), Number(m) - 1, Number(d)).toLocaleDateString(i18n.locale, { year: "numeric", month: "long", day: "numeric" });
+    default: return `${d}-${m}-${y}`;
+  }
+}
+
+/** DICOM date 20240517 -> "17-05-2024" (or the practice's own format). */
 function formatDate(value) {
   if (!/^\d{8}$/.test(value || "")) return value || "";
-  const [y, m, d] = [value.slice(0, 4), value.slice(4, 6), value.slice(6, 8)];
-  const style = format().date;
-  if (style === "dmy") return `${d}/${m}/${y}`;
-  if (style === "mdy") return `${m}/${d}/${y}`;
-  if (style === "dmy_dots") return `${d}.${m}.${y}`;
-  const date = new Date(Number(value.slice(0, 4)), Number(value.slice(4, 6)) - 1, Number(value.slice(6, 8)));
-  return date.toLocaleDateString(i18n.locale, { year: "numeric", month: "long", day: "numeric" });
+  return writeDate(value.slice(0, 4), value.slice(4, 6), value.slice(6, 8));
+}
+
+/** Unix seconds -> local date (as the practice chose) and time. */
+function formatTimestamp(unixSeconds) {
+  const at = new Date(unixSeconds * 1000);
+  const two = (n) => String(n).padStart(2, "0");
+  return `${writeDate(String(at.getFullYear()), two(at.getMonth() + 1), two(at.getDate()))} ${at.toLocaleTimeString(i18n.locale)}`;
 }
 
 /** Seconds -> "1 d 3 h 20 min" / "45 min" / "30 s". */
@@ -336,7 +346,7 @@ async function showStudy(prefetched) {
   const remaining = h("b", { id: "share-remaining" });
   const left = h("b", { id: "share-downloads" });
   const meta = h("div", { class: "share-meta", "aria-live": "polite" },
-    h("div", null, "This link expires in ", remaining, h("span", { class: "muted" }, ` (${new Date(data.expires_at * 1000).toLocaleString(i18n.locale)})`)),
+    h("div", null, "This link expires in ", remaining, h("span", { class: "muted" }, ` (${formatTimestamp(data.expires_at)})`)),
     h("div", null, "Downloads left: ", left));
 
   draw(h("section", { class: "share-card" },
@@ -379,7 +389,7 @@ function showStudies(data, studies) {
       viewer.available ? h("a", { class: "btn primary big", href: viewer.url, target: "_blank", rel: "noopener" }, "View them all online") : null),
     blocks,
     h("div", { class: "share-meta", "aria-live": "polite" },
-      h("div", null, "This link expires in ", remaining, h("span", { class: "muted" }, ` (${new Date(data.expires_at * 1000).toLocaleString(i18n.locale)})`)),
+      h("div", null, "This link expires in ", remaining, h("span", { class: "muted" }, ` (${formatTimestamp(data.expires_at)})`)),
       h("div", null, "Downloads left: ", left, h("span", { class: "muted" }, " (each study downloaded uses one)"))),
     h("p", { class: "muted" }, "You can look at the studies online until the link expires, even when no downloads are left."),
     h("button", { class: "btn small", type: "button", onclick: closeSession }, "Close this session")));

@@ -335,21 +335,31 @@ const MONTHS = {
   es: ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"],
 };
 
-/** DICOM date "20240517" -> "2024-05-17" (or 17/05/2024...: Settings > Appearance). Anything else is shown unchanged. */
-function formatDicomDate(value) {
-  if (!/^\d{8}$/.test(value || "")) return value || "";
-  const [y, m, d] = [value.slice(0, 4), value.slice(4, 6), value.slice(6, 8)];
+/** Year, month, day ("2024", "05", "17") written as chosen in Settings > Appearance (17-05-2024 by default). */
+function writeDate(y, m, d) {
   switch (formatOptions().date) {
+    case "iso": return `${y}-${m}-${d}`;
     case "dmy": return `${d}/${m}/${y}`;
     case "mdy": return `${m}/${d}/${y}`;
     case "dmy_dots": return `${d}.${m}.${y}`;
     case "long": return `${Number(d)} ${(MONTHS[i18n.lang] || MONTHS.en)[Number(m) - 1] || m} ${y}`;
-    default: return `${y}-${m}-${d}`;
+    default: return `${d}-${m}-${y}`;
   }
 }
 
-/** Unix seconds -> local date/time string. */
-const formatTimestamp = (unixSeconds) => (unixSeconds ? new Date(unixSeconds * 1000).toLocaleString(i18n.locale) : t("never"));
+/** DICOM date "20240517" -> "17-05-2024" (or the format of Settings > Appearance). Anything else is shown unchanged. */
+function formatDicomDate(value) {
+  if (!/^\d{8}$/.test(value || "")) return value || "";
+  return writeDate(value.slice(0, 4), value.slice(4, 6), value.slice(6, 8));
+}
+
+/** Unix seconds -> local date (as in Settings > Appearance) and time. */
+function formatTimestamp(unixSeconds) {
+  if (!unixSeconds) return t("never");
+  const at = new Date(unixSeconds * 1000);
+  const two = (n) => String(n).padStart(2, "0");
+  return `${writeDate(String(at.getFullYear()), two(at.getMonth() + 1), two(at.getDate()))} ${at.toLocaleTimeString(i18n.locale)}`;
+}
 
 /** Coloured modality badge (colours defined in app.css through data-m). */
 const chip = (modality) => tint(h("span", { class: "chip", "data-m": modality, title: modalityName(modality) }, modality || "?"), modalityColor(modality));
@@ -3744,7 +3754,7 @@ function openShareDialog(studyOrList, how = null) {
 
   /** Step 2: the link and the password. */
   function showResult(result) {
-    const expires = new Date(result.expires_at * 1000).toLocaleString(i18n.locale);
+    const expires = formatTimestamp(result.expires_at);
     const link = h("input", { readonly: true, value: result.url, "aria-label": "Link", onfocus: (e) => e.target.select() });
     const invitation = () => t("You have been invited to look at an imaging study.\nLink: {url}\nThe link works until {expires}.\nThe password is sent to you separately.", { url: result.url, expires });
     dialog.replaceChildren(h("div", { class: "dialog-form" },
@@ -4256,7 +4266,7 @@ function openUploadLinkDialog(reload) {
     h("div", { class: "dialog-actions" }, h("button", { class: "btn", type: "button", onclick: () => dialog.close() }, "Cancel"), submit)));
 
   function showResult(r) {
-    const expires = new Date(r.expires_at * 1000).toLocaleString(i18n.locale);
+    const expires = formatTimestamp(r.expires_at);
     dialog.replaceChildren(h("div", { class: "dialog-form" },
       h("h2", null, "Upload link created"),
       h("label", null, "Link", h("div", { class: "secret-box" }, h("input", { readonly: true, value: r.url, onfocus: (e) => e.target.select() }), copyButton("Copy link", () => r.url))),
@@ -5001,7 +5011,7 @@ const SETTINGS_FIELDS = {
       hint: "A MedDream viewer of your own: its address with {study_uid} where the study goes. Empty = no MedDream button." },
   ],
   formatting: [
-    { key: "date_format", label: "Dates", type: "select", options: [["iso", "2024-05-17"], ["dmy", "17/05/2024"], ["mdy", "05/17/2024"], ["dmy_dots", "17.05.2024"], ["long", "17 May 2024"]] },
+    { key: "date_format", label: "Dates", type: "select", options: [["dmy_dashes", "17-05-2024"], ["iso", "2024-05-17"], ["dmy", "17/05/2024"], ["mdy", "05/17/2024"], ["dmy_dots", "17.05.2024"], ["long", "17 May 2024"]] },
     { key: "name_format", label: "Patient names", type: "select", options: [["last_first", "DOE, JOHN"], ["first_last", "JOHN DOE"], ["dicom", "DOE^JOHN (as stored)"]] },
     { key: "language", label: "Language", type: "select", options: [["en", "English"], ["es", "Español"]],
       hint: "The language of the portal for everyone, of the invitation page and of the invitation emails. Each person can still choose another language for their own browser (the menu at the top of the page)." },
